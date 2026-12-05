@@ -1,56 +1,138 @@
+// mkdir and stat are POSIX, not C11, so glibc hides them under -std=c11 unless
+// asked.
+#define _DEFAULT_SOURCE
+
 #include "table.h"
 
 #include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
+#include "storage/catalog.h"
 #include "text.h"
 
-static void free_columns(Column *columns, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        free(columns[i].name);
+// ---- Opening ----
+
+// Whether path is a file in TinySQL's older format, which starts "TSQL".
+static int is_old_file(const char *path) {
+    FILE *file = fopen(path, "rb");
+    char magic[4];
+    int old;
+
+    if (!file) {
+        return 0;
     }
-    free(columns);
+    old = fread(magic, 1, 4, file) == 4 && memcmp(magic, "TSQL", 4) == 0;
+    fclose(file);
+    return old;
 }
 
-static void table_free(Table *table) {
-    for (size_t i = 0; i < table->row_count; i++) {
-        values_free(table->rows[i].values, table->rows[i].count);
-        free(table->rows[i].values);
-    }
+static int is_empty_dir(const char *path) {
+    DIR *dir = opendir(path);
+    struct dirent *entry;
+    int empty = 1;
 
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        index_free(&table->constraints[i].rows_by_key);
+    if (!dir) {
+        return 0;
     }
-    free(table->constraints);
-
-    for (size_t i = 0; i < table->index_count; i++) {
-        btree_free(&table->indexes[i].tree);
-        free(table->indexes[i].name);
+    while (empty && (entry = readdir(dir)) != NULL) {
+        empty = strcmp(entry->d_name, ".") == 0 ||
+                strcmp(entry->d_name, "..") == 0;
     }
-
-    free(table->rows);
-    free_columns(table->columns, table->column_count);
-    stats_free(table->stats, table->column_count);
-    free(table->name);
+    closedir(dir);
+    return empty;
 }
 
-void database_init(Database *db) {
-    db->tables = NULL;
-    db->count = 0;
-    db->capacity = 0;
-    db->in_transaction = 0;
-    db->unsaved = 0;
-}
+// Makes the directory if it's missing. Sets *fresh if it has no database yet.
+static int prepare_dir(const char *dir, int *fresh, Error *error) {
+    struct stat info;
 
-void database_free(Database *db) {
-    for (size_t i = 0; i < db->count; i++) {
-        table_free(&db->tables[i]);
+    *fresh = 0;
+    if (stat(dir, &info) != 0) {
+        if (errno != ENOENT) {
+            return fail(error, ERROR_IO, "cannot open '%s': %s", dir,
+                        strerror(errno));
+        }
+        if (mkdir(dir, 0755) != 0) {
+            return fail(error, ERROR_IO, "cannot make '%s': %s", dir,
+                        strerror(errno));
+        }
+        *fresh = 1;
+        return 1;
     }
 
-    free(db->tables);
-    database_init(db);
+    if (!S_ISDIR(info.st_mode)) {
+        if (is_old_file(dir)) {
+            return fail(error, ERROR_FEATURE_NOT_SUPPORTED,
+                        "'%s' is a database in TinySQL's older single-file "
+                        "format; convert it with: tinysql --convert %s "
+                        "<new directory>", dir, dir);
+        }
+        return fail(error, ERROR_IO, "'%s' isn't a directory", dir);
+    }
+
+    char *catalogue = malloc(strlen(dir) + 16);
+    if (!catalogue) {
+        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+    }
+    snprintf(catalogue, strlen(dir) + 16, "%s/%d", dir, PG_CLASS);
+    int has_catalogue = stat(catalogue, &info) == 0;
+    free(catalogue);
+
+    if (has_catalogue) {
+        return 1;
+    }
+    if (!is_empty_dir(dir)) {
+        return fail(error, ERROR_DATA_CORRUPTED,
+                    "'%s' isn't a TinySQL database: it has no catalogue", dir);
+    }
+    *fresh = 1;
+    return 1;
 }
+
+int database_open(Database *db, const char *dir, size_t pool_pages,
+                  Error *error) {
+    int fresh = 1;
+
+    memset(db, 0, sizeof(*db));
+    if (dir) {
+        db->dir = copy_string(dir);
+        if (!db->dir) {
+            return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+        }
+        if (!prepare_dir(dir, &fresh, error)) {
+            free(db->dir);
+            return 0;
+        }
+    }
+
+    if (!pool_init(&db->pool, dir, pool_pages, error)) {
+        free(db->dir);
+        return 0;
+    }
+    if ((dir && fresh && !catalog_create_files(db, error)) ||
+        !database_reload(db, error)) {
+        pool_free(&db->pool);
+        free(db->dir);
+        return 0;
+    }
+    return 1;
+}
+
+void database_close(Database *db) {
+    catalog_free_tables(db);
+    free(db->created.oids);
+    free(db->dropped.oids);
+    pool_free(&db->pool);
+    free(db->dir);
+    memset(db, 0, sizeof(*db));
+}
+
+// ---- The schema ----
 
 Table *database_lookup_table(const Database *db, const char *name) {
     for (size_t i = 0; i < db->count; i++) {
@@ -58,65 +140,7 @@ Table *database_lookup_table(const Database *db, const char *name) {
             return &db->tables[i];
         }
     }
-
     return NULL;
-}
-
-Table *database_create_table(Database *db, const char *name,
-                             const ColumnDef *columns, size_t column_count) {
-    // The grammar requires a column, and calloc(0) may return NULL.
-    assert(column_count > 0);
-
-    // Make room in db first, so a later failure needs no undoing there.
-    if (db->count == db->capacity) {
-        size_t capacity = db->capacity == 0 ? 4 : db->capacity * 2;
-        Table *tables = realloc(db->tables, capacity * sizeof(*tables));
-
-        if (!tables) {
-            return NULL;
-        }
-        db->tables = tables;
-        db->capacity = capacity;
-    }
-
-    // Built in the free slot past the end; count only goes up on success,
-    // so a failure leaves the slot unused.
-    Table *table = &db->tables[db->count];
-    memset(table, 0, sizeof(*table));
-
-    table->name = copy_string(name);
-    table->columns = calloc(column_count, sizeof(*table->columns));
-    if (!table->name || !table->columns) {
-        free(table->name);
-        free(table->columns);
-        return NULL;
-    }
-
-    for (size_t i = 0; i < column_count; i++) {
-        table->columns[i].type = columns[i].type;
-        table->columns[i].not_null = columns[i].not_null;
-        table->columns[i].name = copy_string(columns[i].name);
-
-        if (!table->columns[i].name) {
-            free_columns(table->columns, i);
-            free(table->name);
-            return NULL;
-        }
-    }
-
-    table->column_count = column_count;
-    db->count++;
-    return table;
-}
-
-void database_drop_table(Database *db, Table *table) {
-    assert(table >= db->tables && table < db->tables + db->count);
-    size_t index = (size_t)(table - db->tables);
-
-    table_free(table);
-    memmove(table, table + 1,
-            (db->count - index - 1) * sizeof(*table));
-    db->count--;
 }
 
 int database_find_index(const Database *db, const char *name,
@@ -133,62 +157,6 @@ int database_find_index(const Database *db, const char *name,
     return 0;
 }
 
-// The key borrows any text from values.
-static void index_key(const TreeIndex *index, const Value *values,
-                      Value *key) {
-    for (size_t i = 0; i < index->columns.count; i++) {
-        key[i] = values[index->columns.positions[i]];
-    }
-}
-
-// Undoes a change that ran out of memory partway.
-static void remove_from_indexes(Table *table, size_t count,
-                                const Value *values, size_t row) {
-    Value key[MAX_COLUMNS];
-
-    for (size_t i = 0; i < count; i++) {
-        index_key(&table->indexes[i], values, key);
-        btree_remove(&table->indexes[i].tree, key, row);
-    }
-}
-
-int table_add_index(Table *table, const char *name,
-                    const ColumnList *columns) {
-    assert(table->index_count < MAX_INDEXES);
-
-    TreeIndex *index = &table->indexes[table->index_count];
-    Value key[MAX_COLUMNS];
-
-    index->name = copy_string(name);
-    if (!index->name) {
-        return 0;
-    }
-    index->columns = *columns;
-    btree_init(&index->tree, columns->count);
-
-    for (size_t r = 0; r < table->row_count; r++) {
-        index_key(index, table->rows[r].values, key);
-        if (!btree_insert(&index->tree, key, r)) {
-            btree_free(&index->tree);
-            free(index->name);
-            return 0;
-        }
-    }
-
-    table->index_count++;
-    return 1;
-}
-
-void table_drop_index(Table *table, size_t index) {
-    assert(index < table->index_count);
-
-    btree_free(&table->indexes[index].tree);
-    free(table->indexes[index].name);
-    memmove(&table->indexes[index], &table->indexes[index + 1],
-            (table->index_count - index - 1) * sizeof(TreeIndex));
-    table->index_count--;
-}
-
 int table_lookup_column(const Table *table, const char *name, size_t *index) {
     for (size_t i = 0; i < table->column_count; i++) {
         if (strcmp(table->columns[i].name, name) == 0) {
@@ -196,41 +164,23 @@ int table_lookup_column(const Table *table, const char *name, size_t *index) {
             return 1;
         }
     }
-
     return 0;
 }
 
-int table_add_constraint(Table *table, ConstraintKind kind,
-                         const ColumnList *columns) {
-    assert(table->row_count == 0);
-    assert(columns->count > 0 && columns->count <= table->column_count);
-
-    Constraint *constraints = realloc(
-        table->constraints,
-        (table->constraint_count + 1) * sizeof(*constraints));
-    if (!constraints) {
+int table_autoincrement_column(const Table *table, size_t *column) {
+    if (!table->autoincrement) {
         return 0;
     }
-    table->constraints = constraints;
+    for (size_t i = 0; i < table->constraint_count; i++) {
+        const Constraint *constraint = &table->constraints[i];
 
-    Constraint *constraint = &constraints[table->constraint_count++];
-    constraint->kind = kind;
-    constraint->columns = *columns;
-    index_init(&constraint->rows_by_key);
-
-    switch (kind) {
-        case CONSTRAINT_PRIMARY_KEY:
-            // A key identifies its row, and NULL is no value, so it
-            // can't identify anything.
-            for (size_t i = 0; i < columns->count; i++) {
-                assert(columns->positions[i] < table->column_count);
-                table->columns[columns->positions[i]].not_null = 1;
-            }
-            break;
-        case CONSTRAINT_UNIQUE:
-            break;
+        if (constraint->kind == CONSTRAINT_PRIMARY_KEY &&
+            constraint->columns.count == 1) {
+            *column = constraint->columns.positions[0];
+            return 1;
+        }
     }
-    return 1;
+    return 0;
 }
 
 int column_list_has(const ColumnList *list, size_t column) {
@@ -251,332 +201,193 @@ int key_has_null(const ColumnList *key, const Value *values) {
     return 0;
 }
 
-// FNV-1a, a simple hash that's good enough for an in-memory index: for
-// each byte, mix it in with XOR, then multiply to spread it through all
-// 64 bits. The constants are the published 64-bit ones.
-#define FNV_OFFSET 14695981039346656037ULL
-#define FNV_PRIME  1099511628211ULL
+// ---- Rows ----
 
-static uint64_t hash_byte(uint64_t hash, unsigned char byte) {
-    return (hash ^ byte) * FNV_PRIME;
+static void column_types(const Table *table, DataType *types) {
+    for (size_t c = 0; c < table->column_count; c++) {
+        types[c] = table->columns[c].type;
+    }
 }
 
-uint64_t key_hash(const ColumnList *key, const Value *values) {
-    uint64_t hash = FNV_OFFSET;
-
-    for (size_t i = 0; i < key->count; i++) {
-        const Value *value = &values[key->positions[i]];
-
-        // A bug in the caller: keys with a NULL aren't indexed.
-        assert(value->type != TYPE_NULL);
-
-        if (value->type == TYPE_INT) {
-            // Byte by byte from the value, not its memory, so the hash
-            // doesn't depend on the machine's byte order.
-            uint64_t n = (uint64_t)value->as.integer;
-            for (int b = 0; b < 8; b++) {
-                hash = hash_byte(hash, (unsigned char)(n >> (8 * b)));
-            }
-        } else {
-            for (const char *c = value->as.text; *c != '\0'; c++) {
-                hash = hash_byte(hash, (unsigned char)*c);
-            }
-            // End each text with a 0, so the key ('ab', 'c') doesn't
-            // hash the same as ('a', 'bc').
-            hash = hash_byte(hash, 0);
-        }
-    }
-
-    // Multiplying only carries upwards, so the low bits, which the
-    // index uses to pick a slot, have seen the least mixing. Folding
-    // the high half into the low half fixes that.
-    return hash ^ (hash >> 32);
+void row_free(Row *row) {
+    values_free(row->values, row->count);
+    free(row->values);
+    row->values = NULL;
+    row->count = 0;
 }
 
-int key_equal(const ColumnList *key, const Value *a, const Value *b) {
-    for (size_t i = 0; i < key->count; i++) {
-        const Value *x = &a[key->positions[i]];
-        const Value *y = &b[key->positions[i]];
+int table_fetch_row(const Table *table, ItemPointer address, Row *out,
+                    Error *error) {
+    DataType types[MAX_COLUMNS];
 
-        assert(x->type == y->type && x->type != TYPE_NULL);
-
-        if (x->type == TYPE_INT ? x->as.integer != y->as.integer
-                                : strcmp(x->as.text, y->as.text) != 0) {
-            return 0;
-        }
+    out->count = 0;
+    out->values = malloc(table->column_count * sizeof(Value));
+    if (!out->values) {
+        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
     }
+    column_types(table, types);
+    if (!heap_fetch(table->pool, table->oid, address, types,
+                    table->column_count, out->values, error)) {
+        free(out->values);
+        out->values = NULL;
+        return 0;
+    }
+    out->count = table->column_count;
     return 1;
 }
 
-// What table_find_key is looking for, passed through index_find.
-typedef struct {
-    const Table *table;
-    const ColumnList *key;
-    const Value *values;
-} KeySearch;
-
-static int row_has_key(size_t row, const void *context) {
-    const KeySearch *search = context;
-
-    return key_equal(search->key, search->table->rows[row].values,
-                     search->values);
-}
-
-void stats_free(ColumnStats *stats, size_t column_count) {
-    if (!stats) {
-        return;
-    }
-    for (size_t c = 0; c < column_count; c++) {
-        values_free(stats[c].common, stats[c].common_count);
-        values_free(stats[c].histogram, stats[c].histogram_count);
-    }
-    free(stats);
-}
-
-void table_set_stats(Table *table, ColumnStats *stats) {
-    stats_free(table->stats, table->column_count);
-    table->stats = stats;
-}
-
-int table_find_key(const Table *table, const Constraint *constraint,
-                   const Value *values, size_t *row) {
-    KeySearch search = { table, &constraint->columns, values };
-
-    if (key_has_null(&constraint->columns, values)) {
-        return 0;
-    }
-    return index_find(&constraint->rows_by_key,
-                      key_hash(&constraint->columns, values),
-                      row_has_key, &search, row);
-}
-
-int table_autoincrement_column(const Table *table, size_t *column) {
-    if (!table->autoincrement) {
-        return 0;
-    }
-
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        const Constraint *constraint = &table->constraints[i];
-
-        if (constraint->kind == CONSTRAINT_PRIMARY_KEY) {
-            *column = constraint->columns.positions[0];
-            return 1;
-        }
-    }
-    return 0;
-}
-
-// Raises last_id to value if it's a higher ID, so a later INSERT never chooses
-// it.
-static void note_id(Table *table, size_t column, const Value *value) {
-    size_t id_column;
-
-    if (table_autoincrement_column(table, &id_column) &&
-        column == id_column && value->type == TYPE_INT &&
-        value->as.integer > table->last_id) {
-        table->last_id = value->as.integer;
+// The index's key from values laid out like a row; it borrows their text.
+static void index_key(const TreeIndex *index, const Value *values,
+                      Value *key) {
+    for (size_t i = 0; i < index->columns.count; i++) {
+        key[i] = values[index->columns.positions[i]];
     }
 }
 
-int table_append_row(Table *table, const Value *values) {
-    // Make room in every index first. A failure partway leaves some
-    // indexes bigger than needed, which is harmless.
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        if (!index_reserve(&table->constraints[i].rows_by_key,
-                           table->row_count + 1)) {
-            return 0;
-        }
+// Raises last_id, and the sequence, to the row's ID if it's higher, so a later
+// INSERT never chooses it.
+static int note_id(Table *table, const Value *values, Error *error) {
+    size_t column;
+
+    if (!table_autoincrement_column(table, &column) ||
+        values[column].type != TYPE_INT ||
+        values[column].as.integer <= table->last_id) {
+        return 1;
     }
+    table->last_id = values[column].as.integer;
+    return sequence_write(table->pool, table->sequence, table->last_id, error);
+}
 
-    if (table->row_count == table->row_capacity) {
-        size_t capacity = table->row_capacity == 0
-                              ? 8 : table->row_capacity * 2;
-        Row *rows = realloc(table->rows, capacity * sizeof(*rows));
+static int set_row_count(Table *table, size_t count, Error *error) {
+    table->row_count = count;
+    return catalog_write_reltuples(table, error);
+}
 
-        if (!rows) {
-            return 0;
-        }
-        table->rows = rows;
-        table->row_capacity = capacity;
-    }
-
-    Value *copy = malloc(table->column_count * sizeof(*copy));
-    if (!copy) {
-        return 0;
-    }
-
-    for (size_t i = 0; i < table->column_count; i++) {
+int table_insert_row(Table *table, const Value *values, ItemPointer *out,
+                     Error *error) {
+    for (size_t c = 0; c < table->column_count; c++) {
         // A mismatch means the executor skipped validation.
-        assert(values[i].type == table->columns[i].type ||
-               values[i].type == TYPE_NULL);
-
-        if (!value_copy(&copy[i], &values[i])) {
-            values_free(copy, i);
-            free(copy);
-            return 0;
-        }
+        assert(values[c].type == table->columns[c].type ||
+               values[c].type == TYPE_NULL);
     }
 
-    // B-tree inserts can fail, so they go first, and are undone if one
-    // does.
+    if (!heap_insert(table->pool, table->oid, values, table->column_count,
+                     out, error)) {
+        return 0;
+    }
     for (size_t i = 0; i < table->index_count; i++) {
         Value key[MAX_COLUMNS];
 
-        index_key(&table->indexes[i], copy, key);
-        if (!btree_insert(&table->indexes[i].tree, key, table->row_count)) {
-            remove_from_indexes(table, i, copy, table->row_count);
-            values_free(copy, table->column_count);
-            free(copy);
+        index_key(&table->indexes[i], values, key);
+        if (!btree_insert(&table->indexes[i].tree, key, *out, error)) {
             return 0;
         }
     }
+    return set_row_count(table, table->row_count + 1, error) &&
+           note_id(table, values, error);
+}
 
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        Constraint *constraint = &table->constraints[i];
+static int same_key(const TreeIndex *index, const Value *a, const Value *b) {
+    for (size_t i = 0; i < index->columns.count; i++) {
+        size_t c = index->columns.positions[i];
 
-        if (!key_has_null(&constraint->columns, copy)) {
-            index_insert(&constraint->rows_by_key,
-                         key_hash(&constraint->columns, copy),
-                         table->row_count);
+        if (a[c].type != b[c].type || value_compare(&a[c], &b[c]) != 0) {
+            return 0;
         }
     }
-
-    for (size_t i = 0; i < table->column_count; i++) {
-        note_id(table, i, &copy[i]);
-    }
-
-    Row *row = &table->rows[table->row_count++];
-    row->values = copy;
-    row->count = table->column_count;
     return 1;
 }
 
-// The new keys go in first, as only that can fail, so running out of memory
-// changes nothing.
-static int move_in_indexes(Table *table, size_t row, size_t column,
-                           const Value *value) {
-    const Value *values = table->rows[row].values;
-    Value after[MAX_COLUMNS];
-    Value key[MAX_COLUMNS];
-    int moves[MAX_INDEXES];
+int table_update_row(Table *table, ItemPointer address, const Value *values,
+                     ItemPointer *out, Error *error) {
+    Row old;
 
-    memcpy(after, values, table->column_count * sizeof(Value));
-    after[column] = *value;
-
-    // An unchanged key stays where it is; inserting it again would be a
-    // duplicate entry.
-    for (size_t i = 0; i < table->index_count; i++) {
-        moves[i] = column_list_has(&table->indexes[i].columns, column) &&
-                   (value->type != values[column].type ||
-                    value_compare(value, &values[column]) != 0);
+    if (!table_fetch_row(table, address, &old, error)) {
+        return 0;
+    }
+    if (!heap_update(table->pool, table->oid, address, values,
+                     table->column_count, out, error)) {
+        row_free(&old);
+        return 0;
     }
 
-    for (size_t i = 0; i < table->index_count; i++) {
-        if (!moves[i]) {
+    int moved = item_pointer_compare(&address, out) != 0;
+    int ok = 1;
+
+    // An entry whose key and address are the same stays.
+    for (size_t i = 0; i < table->index_count && ok; i++) {
+        const TreeIndex *index = &table->indexes[i];
+        Value key[MAX_COLUMNS];
+
+        if (!moved && same_key(index, old.values, values)) {
             continue;
         }
-        index_key(&table->indexes[i], after, key);
-        if (!btree_insert(&table->indexes[i].tree, key, row)) {
-            for (size_t j = 0; j < i; j++) {
-                if (moves[j]) {
-                    index_key(&table->indexes[j], after, key);
-                    btree_remove(&table->indexes[j].tree, key, row);
-                }
-            }
-            return 0;
+        index_key(index, old.values, key);
+        ok = btree_remove(&index->tree, key, address, error);
+        if (ok) {
+            index_key(index, values, key);
+            ok = btree_insert(&index->tree, key, *out, error);
         }
     }
-
-    for (size_t i = 0; i < table->index_count; i++) {
-        if (moves[i]) {
-            index_key(&table->indexes[i], values, key);
-            btree_remove(&table->indexes[i].tree, key, row);
-        }
-    }
-    return 1;
+    row_free(&old);
+    return ok && note_id(table, values, error);
 }
 
-int table_set_value(Table *table, size_t row, size_t column,
-                    const Value *value) {
-    assert(row < table->row_count && column < table->column_count);
-    // A mismatch means the executor skipped validation.
-    assert(value->type == table->columns[column].type ||
-           value->type == TYPE_NULL);
+int table_delete_row(Table *table, ItemPointer address, Error *error) {
+    Row old;
 
-    Value copy;
-
-    if (!value_copy(&copy, value)) {
+    if (!table_fetch_row(table, address, &old, error)) {
         return 0;
     }
 
-    const Value *values = table->rows[row].values;
+    int ok = 1;
+    for (size_t i = 0; i < table->index_count && ok; i++) {
+        Value key[MAX_COLUMNS];
 
-    if (!move_in_indexes(table, row, column, &copy)) {
-        values_free(&copy, 1);
+        index_key(&table->indexes[i], old.values, key);
+        ok = btree_remove(&table->indexes[i].tree, key, address, error);
+    }
+    row_free(&old);
+
+    return ok && heap_delete(table->pool, table->oid, address, error) &&
+           set_row_count(table, table->row_count - 1, error);
+}
+
+int table_find_key(const Table *table, const Constraint *constraint,
+                   const Value *values, int *found, ItemPointer *row,
+                   Error *error) {
+    const TreeIndex *index = &table->indexes[constraint->index];
+    Value key[MAX_COLUMNS];
+    BTreeCursor cursor;
+
+    *found = 0;
+    if (key_has_null(&constraint->columns, values)) {
+        return 1;
+    }
+
+    index_key(index, values, key);
+    if (!btree_seek_first(&index->tree, key, index->columns.count, 1, &cursor,
+                          error)) {
         return 0;
     }
+    if (btree_cursor_valid(&cursor)) {
+        const Value *entry = btree_cursor_key(&cursor);
 
-    // The row is filed under its old key, which is about to change.
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        Constraint *constraint = &table->constraints[i];
-
-        if (column_list_has(&constraint->columns, column) &&
-            !key_has_null(&constraint->columns, values)) {
-            index_remove(&constraint->rows_by_key,
-                         key_hash(&constraint->columns, values), row);
+        *found = 1;
+        for (size_t i = 0; i < index->columns.count && *found; i++) {
+            *found = value_compare(&entry[i], &key[i]) == 0;
         }
+        *row = btree_cursor_row(&cursor);
     }
-
-    // Free the old value only once the new one is ready, so a failure leaves
-    // the old one in place.
-    Value *slot = &table->rows[row].values[column];
-    values_free(slot, 1);
-    *slot = copy;
-    note_id(table, column, slot);
-
-    // Each index has room for every row, as table_append_row reserved
-    // it, and this row isn't in any it's being added to, so these can't
-    // fail.
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        Constraint *constraint = &table->constraints[i];
-
-        if (column_list_has(&constraint->columns, column) &&
-            !key_has_null(&constraint->columns, values)) {
-            index_insert(&constraint->rows_by_key,
-                         key_hash(&constraint->columns, values), row);
-        }
-    }
+    btree_cursor_close(&cursor);
     return 1;
 }
 
-void table_delete_row(Table *table, size_t index) {
-    assert(index < table->row_count);
+int table_scan_begin(const Table *table, TableScan *scan, Error *error) {
+    return heap_scan_begin(scan, table->pool, table->oid, error);
+}
 
-    Row *row = &table->rows[index];
-
-    // Every later row moves down one place, so its position in each
-    // index does too. This reads every slot, so deleting a row is O(n),
-    // as the memmove below already is.
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        Constraint *constraint = &table->constraints[i];
-
-        if (!key_has_null(&constraint->columns, row->values)) {
-            index_remove(&constraint->rows_by_key,
-                         key_hash(&constraint->columns, row->values), index);
-        }
-        index_shift_rows(&constraint->rows_by_key, index);
-    }
-
-    remove_from_indexes(table, table->index_count, row->values, index);
-    for (size_t i = 0; i < table->index_count; i++) {
-        btree_shift_rows(&table->indexes[i].tree, index);
-    }
-
-    values_free(row->values, row->count);
-    free(row->values);
-
-    // The array keeps its capacity for later inserts.
-    memmove(row, row + 1,
-            (table->row_count - index - 1) * sizeof(*row));
-    table->row_count--;
+int table_scan_next(TableScan *scan, int *found, ItemPointer *row,
+                    Error *error) {
+    return heap_scan_next(scan, found, row, error);
 }

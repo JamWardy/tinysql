@@ -46,8 +46,8 @@ int run_statement(Server *server, const char *sql, const Value *params,
     Result result;
 
     result_init(&result);
-    int ok = tinysql_run(server->db, server->path, sql, params, param_count,
-                         &result, error);
+    int ok = tinysql_run(server->db, sql, params, param_count, &result,
+                         error);
     result_free(&result);
     return ok;
 }
@@ -76,6 +76,8 @@ void close_connection(Server *server, Connection *conn) {
         fprintf(stderr, "tinysql-server: a replica disconnected\n");
     }
 
+    snapshot_free(conn->snapshot);
+    conn->snapshot = NULL;
     close(conn->fd);
     buffer_free(&conn->in);
     buffer_free(&conn->out);
@@ -164,6 +166,7 @@ static void accept_connections(Server *server) {
         conn->fd = fd;
         buffer_init(&conn->in);
         buffer_init(&conn->out);
+        conn->snapshot = NULL;
         conn->timed_out = 0;
     }
 }
@@ -205,7 +208,11 @@ static void send_reply(Server *server, Connection *conn) {
         return;
     }
     buffer_consume(&conn->out, (size_t)count);
-    if (conn->out.length > 0 || conn->state == CONNECTION_REPLICA) {
+    if (conn->state == CONNECTION_REPLICA) {
+        snapshot_refill(server, conn);
+        return;
+    }
+    if (conn->out.length > 0) {
         return;
     }
 
@@ -235,7 +242,7 @@ static void replicate(Server *server, const Query *query,
     if (result && result->type == STMT_ROLLBACK) {
         discard_unit(server);
     }
-    if (!server->db->in_transaction) {
+    if (server->db->transaction == TRANSACTION_NONE) {
         send_unit(server);
     }
 }
@@ -264,12 +271,10 @@ static int run_query(Server *server, Connection *conn,
 
     result_init(&result);
     int ok = server->role == SERVER_REPLICA
-                 ? tinysql_run_read_only(server->db, server->path, query.sql,
-                                         query.params, query.param_count,
-                                         &result, &error)
-                 : tinysql_run(server->db, server->path, query.sql,
-                               query.params, query.param_count, &result,
-                               &error);
+                 ? tinysql_run_read_only(server->db, query.sql, query.params,
+                                         query.param_count, &result, &error)
+                 : tinysql_run(server->db, query.sql, query.params,
+                               query.param_count, &result, &error);
     if (server->role == SERVER_PRIMARY) {
         replicate(server, &query, ok ? &result : NULL, &error);
     }
@@ -298,10 +303,10 @@ static void serve_query(Server *server, Connection *conn) {
     buffer_consume(&conn->in, PROTOCOL_HEADER_SIZE + body_length);
 
     // Whoever leaves a transaction open owns it until it ends.
-    server->owner = server->db->in_transaction ? conn : NULL;
+    server->owner = server->db->transaction != TRANSACTION_NONE ? conn : NULL;
 
     if (!written ||
-        !protocol_write_ready(&reply, server->db->in_transaction) ||
+        !protocol_write_ready(&reply, transaction_status(server->db)) ||
         !buffer_append(&conn->out, reply.data, reply.length)) {
         buffer_free(&reply);
         close_connection(server, conn);
@@ -556,6 +561,7 @@ int server_run(Database *db, const char *path, const ServerOptions *options) {
 
     server.db = db;
     server.path = path;
+    server.pool_pages = options->pool_pages;
     server.owner = NULL;
     server.next_ticket = 0;
     if (options->replica) {

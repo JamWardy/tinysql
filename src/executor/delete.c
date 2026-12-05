@@ -5,7 +5,7 @@
 int execute_delete(Database *db, const Statement *stmt,
                    const ParamList *params, Result *result, Error *error) {
     const DeleteStatement *delete = &stmt->as.delete;
-    Table *table = resolve_table(db, stmt->table_name, error);
+    Table *table = resolve_table_to_change(db, stmt->table_name, error);
 
     if (!table) {
         return 0;
@@ -24,18 +24,21 @@ int execute_delete(Database *db, const Statement *stmt,
         return 0;
     }
 
-    PositionList matched;
+    // Every row is found before any goes. Deleting one moves no other.
+    RowList matched;
+    int in_order;
+    int ok;
 
-    if (!where_collect_positions(table, where, &matched, error)) {
+    if (!where_collect_rows(table, where, NULL, &matched, &in_order, error)) {
         return 0;
     }
 
-    // From the last, so deleting a row doesn't move the ones still to go.
-    for (size_t i = matched.count; i > 0; i--) {
-        table_delete_row(table, matched.positions[i - 1]);
+    ok = 1;
+    for (size_t i = 0; i < matched.count && ok; i++) {
+        ok = table_delete_row(table, matched.addresses[i], error);
     }
 
     result->changed = matched.count;
-    free(matched.positions);
-    return 1;
+    free(matched.addresses);
+    return ok;
 }

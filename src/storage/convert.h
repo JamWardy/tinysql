@@ -1,17 +1,15 @@
-#ifndef TINYSQL_PERSIST_H
-#define TINYSQL_PERSIST_H
+#ifndef TINYSQL_STORAGE_CONVERT_H
+#define TINYSQL_STORAGE_CONVERT_H
 
 #include <stddef.h>
 
 #include "error.h"
-#include "table.h"
 
-// Writes a complete copy beside path, then renames it over path, so a failure
-// partway leaves the old file intact.
-int database_save(const Database *db, const char *path, Error *error);
-
-// db must be empty. A missing file isn't an error: db stays empty, and the
-// first save creates the file. On failure db is left empty.
-int database_load(Database *db, const char *path, Error *error);
+// Copies the database in path, a file in TinySQL's older single-file format,
+// file format versions 1 to 8, into a new database in dir, which must be
+// missing or empty. The old file is only read. pool_pages is the buffer pool's
+// size; rows are written out as they go, so the file may be bigger.
+int database_convert(const char *path, const char *dir, size_t pool_pages,
+                     Error *error);
 
 #endif

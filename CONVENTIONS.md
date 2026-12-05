@@ -8,7 +8,7 @@ Related notes: [FIXED_ARRAYS_VS_HEAP.md](FIXED_ARRAYS_VS_HEAP.md) for
 where memory comes from, [C_LIBRARY.md](C_LIBRARY.md) for the library
 functions we call, [GRAMMAR.md](GRAMMAR.md) for the SQL we accept,
 [DESIGN.md](DESIGN.md) for what it does, and [INDEXES.md](INDEXES.md)
-for the hash index and the B+ tree, and why each is used where it is.
+for the B+ tree, and why indexes are B-trees.
 
 ## Functions
 
@@ -42,8 +42,9 @@ A function that can fail does one of two things:
   quotes. For example: `column 'age' is INT but the value is TEXT`.
 - **`assert` is for bugs in TinySQL only**, never for bad SQL or a bad
   file. Those are the user's input and get an error message.
-- **The database file is untrusted.** Check every count, length and type
-  in it before using it, as `persist.c` does.
+- **The database's files are untrusted.** Check every count, length,
+  offset and type in a page before using it, as `heap.c`, `btree.c` and
+  `catalog.c` do, and in an old file, as `convert.c` does.
 
 ## Pointers and ownership
 
@@ -196,9 +197,10 @@ reasoning. In short:
 - **Keep the docs in step:** `GRAMMAR.md` for a change to the SQL
   accepted, `DESIGN.md` for a change to what it does, `TODO.md` when
   something is done, `C_LIBRARY.md` for new library functions.
-- **Changing the file format?** Update the layout comment in
-  `persist.c`, bump `FORMAT_VERSION`, and keep loading every older
-  version.
+- **Changing how pages are laid out?** Update the layout comment where
+  it's described: `tuple.h` for rows and keys, `heap.h` for a table's
+  pages, `btree.c` for an index's, `fsm.h` for the free space map, and
+  `DESIGN.md`'s table for the catalogue.
 - **Commits** go on `main`, one logical change each, and each one
   builds. The subject says what changed, in the imperative ("Add",
   "Split"); the body says why.

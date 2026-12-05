@@ -11,22 +11,30 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define RETRY_DELAY 1.0  // Seconds.
+
+static int start_receiving(Server *server, Error *error);
+static int stop_receiving_file(Upstream *upstream, Error *error);
 
 void upstream_init(Upstream *upstream, int primary_port) {
     upstream->state = UPSTREAM_DISCONNECTED;
     upstream->primary_port = primary_port;
     upstream->retry_at = 0;  // Straight away.
+    upstream->receiving = NULL;
     buffer_init(&upstream->in);
     buffer_init(&upstream->out);
 }
 
 void upstream_close(Upstream *upstream) {
+    Error ignored;
+
     if (upstream->state != UPSTREAM_DISCONNECTED) {
         close(upstream->fd);
     }
+    (void)stop_receiving_file(upstream, &ignored);
     buffer_free(&upstream->in);
     buffer_free(&upstream->out);
     upstream->state = UPSTREAM_DISCONNECTED;
@@ -50,8 +58,12 @@ static void disconnect(Server *server, const char *why) {
 static void connected(Server *server) {
     Upstream *upstream = &server->as.upstream;
 
+    Error error;
+
     upstream->state = UPSTREAM_SYNCING;
-    if (!protocol_write_replicate(&upstream->out)) {
+    if (!start_receiving(server, &error)) {
+        disconnect(server, error.message);
+    } else if (!protocol_write_replicate(&upstream->out)) {
         disconnect(server, "out of memory");
     }
 }
@@ -195,26 +207,6 @@ int upstream_retry_at(const Upstream *upstream, double *at) {
 
 // ---- Applying ----
 
-static int write_file(const char *path, const unsigned char *bytes,
-                      size_t length, Error *error) {
-    FILE *file = fopen(path, "wb");
-
-    if (!file) {
-        return fail(error, ERROR_IO, "cannot create '%s': %s", path,
-                    strerror(errno));
-    }
-
-    size_t written = fwrite(bytes, 1, length, file);
-    int failed = written != length || ferror(file);
-    failed |= fclose(file) != 0;
-
-    if (failed) {
-        remove(path);
-        return fail(error, ERROR_IO, "error writing '%s'", path);
-    }
-    return 1;
-}
-
 // path with suffix on the end, or NULL if memory ran out.
 static char *with_suffix(const char *path, const char *suffix) {
     size_t length = strlen(path);
@@ -228,43 +220,113 @@ static char *with_suffix(const char *path, const char *suffix) {
     return joined;
 }
 
-// The snapshot becomes this server's file and database. It's loaded before
-// it replaces the file, so a bad one leaves both as they were.
-static int load_snapshot(Server *server, const unsigned char *bytes,
-                         size_t length, Error *error) {
-    char *temp_path = with_suffix(server->path, ".snapshot");
-    Database fresh;
+// Where the snapshot's files go as they arrive: "<dir>.snapshot", emptied
+// first.
+static int start_receiving(Server *server, Error *error) {
+    char *incoming = with_suffix(server->path, ".snapshot");
 
-    if (!temp_path) {
+    if (!incoming) {
         return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
     }
-    if (!write_file(temp_path, bytes, length, error)) {
-        free(temp_path);
-        return 0;
-    }
-
-    database_init(&fresh);
-    if (!database_load(&fresh, temp_path, error)) {
-        remove(temp_path);
-        free(temp_path);
-        return 0;
-    }
-
-    if (rename(temp_path, server->path) != 0) {
-        fail(error, ERROR_IO, "cannot replace '%s': %s", server->path,
+    dir_remove(incoming);
+    if (mkdir(incoming, 0755) != 0) {
+        fail(error, ERROR_IO, "cannot make '%s': %s", incoming,
              strerror(errno));
-        database_free(&fresh);
-        remove(temp_path);
-        free(temp_path);
+        free(incoming);
         return 0;
     }
-    free(temp_path);
-
-    database_free(server->db);
-    *server->db = fresh;  // database_init left no transaction open.
-    fprintf(stderr, "tinysql-server: copied the primary's %zu-byte "
-                    "snapshot\n", length);
+    free(incoming);
     return 1;
+}
+
+static int stop_receiving_file(Upstream *upstream, Error *error) {
+    int failed = 0;
+
+    if (upstream->receiving) {
+        failed = ferror(upstream->receiving);
+        failed |= fclose(upstream->receiving) != 0;
+        upstream->receiving = NULL;
+    }
+    return !failed || fail(error, ERROR_IO, "cannot write the snapshot");
+}
+
+static int receive_file(Server *server, const unsigned char *body,
+                        size_t length, Error *error) {
+    Upstream *upstream = &server->as.upstream;
+    char *incoming = with_suffix(server->path, ".snapshot");
+    char *name;
+
+    if (!incoming) {
+        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+    }
+    if (!stop_receiving_file(upstream, error) ||
+        !protocol_read_snapshot_file(body, length, &name, error)) {
+        free(incoming);
+        return 0;
+    }
+
+    char *path = path_join(incoming, name);
+    upstream->receiving = path ? fopen(path, "wb") : NULL;
+    if (!upstream->receiving) {
+        fail(error, ERROR_IO, "cannot make the snapshot's '%s'", name);
+    }
+    free(path);
+    free(name);
+    free(incoming);
+    return upstream->receiving != NULL;
+}
+
+static int receive_data(Upstream *upstream, const unsigned char *body,
+                        size_t length, Error *error) {
+    if (!upstream->receiving) {
+        return fail(error, ERROR_PROTOCOL_VIOLATION,
+                    "the primary sent data before a file");
+    }
+    return fwrite(body, 1, length, upstream->receiving) == length ||
+           fail(error, ERROR_IO, "cannot write the snapshot");
+}
+
+// The database can't carry on without its files, so stopping is all that's
+// left.
+static void fail_swap(const char *why) {
+    fprintf(stderr, "tinysql-server: cannot use the primary's snapshot, "
+                    "stopping: %s\n", why);
+    exit(1);
+}
+
+// The snapshot becomes this server's database. It's opened before it replaces
+// the old, so a bad one leaves the old as it was.
+static int finish_receiving(Server *server, Error *error) {
+    char *incoming = with_suffix(server->path, ".snapshot");
+    char *old = with_suffix(server->path, ".old");
+    Database fresh;
+    int ok = incoming && old;
+
+    if (!ok) {
+        fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+    }
+    ok = ok && stop_receiving_file(&server->as.upstream, error) &&
+         database_open(&fresh, incoming, MIN_POOL_PAGES, error);
+    if (ok) {
+        database_close(&fresh);
+        database_close(server->db);
+
+        dir_remove(old);
+        if (rename(server->path, old) != 0 ||
+            rename(incoming, server->path) != 0) {
+            fail_swap(strerror(errno));
+        }
+        dir_remove(old);
+        if (!database_open(server->db, server->path, server->pool_pages,
+                           error)) {
+            fail_swap(error->message);
+        }
+        fprintf(stderr, "tinysql-server: copied the primary's snapshot\n");
+    }
+
+    free(incoming);
+    free(old);
+    return ok;
 }
 
 // One commit on the primary, as one transaction here. Any failure means the
@@ -287,7 +349,7 @@ static int apply_unit(Server *server, const unsigned char *body,
     ok = ok && run_statement(server, "COMMIT;", NULL, 0, error);
     unit_free(&unit);
 
-    if (!ok && server->db->in_transaction) {
+    if (!ok && server->db->transaction != TRANSACTION_NONE) {
         rollback_owner(server, "a change from the primary failed");
     }
     return ok;
@@ -311,12 +373,21 @@ static int apply_message(Server *server, unsigned char type,
                          Error *error) {
     Upstream *upstream = &server->as.upstream;
 
-    if (type == MESSAGE_SNAPSHOT && upstream->state == UPSTREAM_SYNCING) {
-        if (!load_snapshot(server, body, length, error)) {
-            return 0;
+    if (upstream->state == UPSTREAM_SYNCING) {
+        switch (type) {
+            case MESSAGE_SNAPSHOT_FILE:
+                return receive_file(server, body, length, error);
+            case MESSAGE_SNAPSHOT_DATA:
+                return receive_data(upstream, body, length, error);
+            case MESSAGE_SNAPSHOT_DONE:
+                if (!finish_receiving(server, error)) {
+                    return 0;
+                }
+                upstream->state = UPSTREAM_STREAMING;
+                return 1;
+            default:
+                break;
         }
-        upstream->state = UPSTREAM_STREAMING;
-        return 1;
     }
     if (type == MESSAGE_UNIT && upstream->state == UPSTREAM_STREAMING) {
         return apply_unit(server, body, length, error);

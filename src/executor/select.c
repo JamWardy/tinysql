@@ -6,8 +6,8 @@
 
 // A matched row with its ORDER BY value, worked out before sorting.
 typedef struct {
-    const Row *row;
-    Value key;  // Text points into the row or the statement.
+    ItemPointer row;
+    Value key;  // Owns its text, as the row is read again later.
 } SortRow;
 
 // qsort passes its comparison function only the two elements, so the
@@ -23,10 +23,10 @@ static int compare_rows(const void *a, const void *b) {
         c = -c;
     }
 
-    // qsort may reorder equal elements, so break ties by position in
-    // the table (the rows are one array), keeping insertion order.
+    // qsort may reorder equal elements, so break ties by the rows' order in
+    // the table.
     if (c == 0) {
-        c = (x->row > y->row) - (x->row < y->row);
+        c = item_pointer_compare(&x->row, &y->row);
     }
     return c;
 }
@@ -146,8 +146,15 @@ int select_append_row(const ExprContext *ctx, const SelectList *list,
     return 1;
 }
 
+static void free_sorted(SortRow *sorted, size_t count) {
+    for (size_t r = 0; r < count; r++) {
+        values_free(&sorted[r].key, 1);
+    }
+    free(sorted);
+}
+
 // Sorted by the ORDER BY if there is one; *count is how many to keep for the
-// LIMIT. The caller frees *sorted.
+// LIMIT. The caller frees *sorted with free_sorted.
 static int sort_rows(const ExprContext *ctx, const SelectStatement *select,
                      long long limit, int in_order, const RowList *rows,
                      SortRow **sorted, size_t *count, Error *error) {
@@ -160,12 +167,26 @@ static int sort_rows(const ExprContext *ctx, const SelectStatement *select,
     }
 
     for (size_t r = 0; r < rows->count; r++) {
-        (*sorted)[r].row = rows->rows[r];
+        int ok = 1;
 
-        if (select->has_order &&
-            !expr_evaluate(ctx, select->order_by, rows->rows[r],
-                           &(*sorted)[r].key, error)) {
-            free(*sorted);
+        (*sorted)[r].row = rows->addresses[r];
+        (*sorted)[r].key.type = TYPE_NULL;
+
+        // Only an ORDER BY needs the row read now.
+        if (select->has_order) {
+            Row row;
+            Value key;
+
+            ok = row_list_fetch(rows, r, &row, error);
+            if (ok) {
+                ok = expr_evaluate(ctx, select->order_by, &row, &key, error) &&
+                     (value_copy(&(*sorted)[r].key, &key) ||
+                      fail(error, ERROR_OUT_OF_MEMORY, "out of memory"));
+                row_free(&row);
+            }
+        }
+        if (!ok) {
+            free_sorted(*sorted, r);
             return 0;
         }
     }
@@ -197,11 +218,16 @@ static int select_rows(const ExprContext *ctx, const SelectStatement *select,
     int ok = 1;
 
     for (size_t r = 0; r < count && ok; r++) {
-        ok = select_append_row(ctx, &select->list, sorted[r].row, result,
-                               error);
+        Row row;
+
+        ok = table_fetch_row(rows->table, sorted[r].row, &row, error);
+        if (ok) {
+            ok = select_append_row(ctx, &select->list, &row, result, error);
+            row_free(&row);
+        }
     }
 
-    free(sorted);
+    free_sorted(sorted, rows->count);
     return ok;
 }
 
@@ -209,17 +235,21 @@ static int select_rows(const ExprContext *ctx, const SelectStatement *select,
 static int select_aggregates(ExprContext *ctx, const SelectStatement *select,
                              long long limit, const RowList *rows,
                              Result *result, Error *error) {
-    for (int i = 0; i < select->list.item_count; i++) {
-        if (!expr_compute_aggregates(ctx, select->list.items[i].expr, rows,
-                                     error)) {
-            return 0;
-        }
+    int ok = 1;
+
+    for (int i = 0; i < select->list.item_count && ok; i++) {
+        ok = expr_compute_aggregates(ctx, select->list.items[i].expr, rows,
+                                     error);
     }
 
-    if (select->has_limit && limit == 0) {
-        return 1;
+    if (ok && !(select->has_limit && limit == 0)) {
+        ok = select_append_row(ctx, &select->list, NULL, result, error);
     }
-    return select_append_row(ctx, &select->list, NULL, result, error);
+
+    for (int i = 0; i < select->list.item_count; i++) {
+        expr_free_aggregates(ctx, select->list.items[i].expr);
+    }
+    return ok;
 }
 
 int execute_select(Database *db, const Statement *stmt,
@@ -281,6 +311,6 @@ int execute_select(Database *db, const Statement *stmt,
                                      error)
                  : select_rows(&ctx, select, limit, in_order, &matched,
                                result, error);
-    free(matched.rows);
+    free(matched.addresses);
     return ok;
 }

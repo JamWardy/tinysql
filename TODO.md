@@ -70,10 +70,33 @@ Done:
 - [x] Split `executor.c` (1,250 lines) into `src/executor/`, one file
       per statement, as `CONVENTIONS.md` describes
 - [x] Split `parser.c` (980 lines) into `src/parser/` the same way
+- [x] Paged storage, as `DESIGN.md` describes under "Storage" and
+      "Transactions":
+  - [x] Pages and files: a directory, a file per table and index,
+        1 GB segments, 8 KB pages
+  - [x] Buffer pool with clock-sweep eviction, keeping a transaction's
+        changed pages until `COMMIT`
+  - [x] Table pages with slots, rows addressed by page and slot, and
+        the free space map
+  - [x] B+ tree indexes on pages, replacing `btree.c` and the hash
+        index in `index.c`
+  - [x] Catalogue tables for the schema and statistics
+  - [x] A sequence per `AUTOINCREMENT` table for its highest ID
+  - [x] Keys' B-tree indexes in the planner like any index, as
+        `DESIGN.md` describes under "Keys"
+  - [x] Executor reads rows through cursors instead of `Row *`
+  - [x] `COMMIT` writes changed pages; `ROLLBACK` discards them
+  - [x] A failed statement aborts the transaction, with `'E'` in the
+        server's ready message, and `tinysqlclient` taking `'E'` as in
+        a transaction
+  - [x] `--shared-buffers` option for the server and the REPL
+  - [x] `tinysql --convert`, from file format versions 1 to 8
+  - [x] Replica snapshot as every file, sent in chunks
+  - [x] Point the shop's `justfile` at database directories
+  - [x] Update `README.md` for paged storage
 
 Later, nice but not needed for the shop:
 
-- [ ] DELETE in one pass (see below)
 - [ ] Foreign keys (`REFERENCES`); see "Keys and constraints" below
 - [ ] Threads in the server, so statements from several connections
       run at once. TinySQL isn't thread-safe yet: statements are parsed
@@ -99,9 +122,6 @@ Later, nice but not needed for the shop:
 - [ ] `OFFSET`, for page 2 of a list; search pages by `id` instead
 - [ ] `GROUP BY`
 - [ ] `JOIN`; until then the services run one query per table
-- [ ] Paged storage: the file as fixed-size pages, with
-      a buffer pool holding only the pages in use, so a database can be
-      bigger than memory. Tables and B-tree indexes become pages
 - [ ] A write-ahead log (WAL), after paged storage: `COMMIT` appends
       what changed instead of rewriting the whole file, with a
       checkpoint now and then, and recovery that replays the log after
@@ -142,9 +162,8 @@ Why each item in the list is needed:
 
 - **Transactions.** Reserving is several statements: lock the item,
   count what's reserved, insert the order. If another order slips in
-  between, the item is oversold. Since the database is in memory and
-  saved whole, `BEGIN` can stop saving, `COMMIT` save, and `ROLLBACK`
-  reload the file.
+  between, the item is oversold. Changed pages wait in the buffer
+  pool, so `COMMIT` writes them and `ROLLBACK` throws them away.
 - **`FOR UPDATE`.** The design locks the item row while reserving and
   confirming, so two orders for the last unit can't both see it free.
 - **IDs.** Without them, the server takes `MAX(id) + 1`, and two
@@ -161,31 +180,6 @@ Why each item in the list is needed:
   copy, and the last save wins; see `../DESIGN.md`.
 - **Replication.** Search reads a replica, so search load never slows
   ordering. The replica may be a few seconds behind.
-
-## DELETE: remove matching rows in one pass
-
-Now, `execute_delete` calls `table_delete_row` per matching row, and each
-call `memmove`s every later row down one place, then lowers every later
-position in each key's index (`index_shift_rows`). Deleting k of n rows
-moves about k × n rows: O(n²) for `DELETE FROM t;`.
-
-Instead, compact in one pass with two indexes: read every row, free the
-ones that match, and move each kept row down to the next free position.
-Each row is freed or moved once, so it's O(n). Then rebuild each key's
-index once from the kept rows, rather than fixing it row by row.
-
-The storage layer can't evaluate a WHERE, so the executor passes a
-function pointer, with a context pointer for the `Filter`:
-
-```c
-// Frees every row that matches, keeping the others in order.
-// Returns how many rows were deleted.
-size_t table_delete_rows(Table *table,
-                         int (*matches)(const Row *row, const void *context),
-                         const void *context);
-```
-
-`table_delete_row` can then go, unless something else needs it.
 
 ## Keys and constraints: one list per table
 
@@ -207,30 +201,27 @@ is a list of one. PostgreSQL's `pg_constraint` works the same way.
 
 ### Done: PRIMARY KEY
 
-Built this way: `Constraint` in `table.h` (a kind, a `ColumnList` and an
-`Index`), filled by `table_add_constraint` from `CREATE TABLE` or the
-loader, and stored in the file from version 4. Both SQL forms fill the
-same list. `PRIMARY KEY` sets `NOT NULL` on its columns, so the existing
-NULL checks cover it. The index (`index.c`) is rebuilt as rows are
-loaded, not stored, and `table.c` keeps it up to date through every
-change. `INSERT`, `UPDATE` and the loader reject duplicate keys, and a
-`WHERE` that pins down a whole key uses the index.
+Built this way: `Constraint` in `table.h` (a kind, a `ColumnList` and
+its index), read from `pg_constraint`, which `CREATE TABLE` fills. Both
+SQL forms fill the same list. `PRIMARY KEY` sets `NOT NULL` on its
+columns, so the existing NULL checks cover it. Its index is a B-tree
+like any other, which `table.c` keeps up to date through every change.
+`INSERT`, `UPDATE` and `tinysql --convert` reject duplicate keys.
 
 ### Done: UNIQUE
 
-Built the same way, as a second kind (`CONSTRAINT_UNIQUE`, kind 2 in
-the file from version 5). A table keeps up to `MAX_KEYS` (8) keys, and
-rejects two with the same columns. A key with a `NULL` stays out of its
-index (`key_has_null`), so `table_find_key` never finds it and it can't
-clash. `DESIGN.md` describes how it behaves, under "Keys".
+Built the same way, as a second kind (`CONSTRAINT_UNIQUE`, `'u'` in
+`pg_constraint`). A table keeps up to `MAX_KEYS` (8) keys, and rejects
+two with the same columns. A key with a `NULL` is in its index, for
+ranges and order, but `table_find_key` never looks one up
+(`key_has_null`), so it can't clash. `DESIGN.md` describes how it behaves, under "Keys".
 
 ### Later: REFERENCES
 
 Each constraint also needs its parent table, by name because a
 `Table *` moves when tables are created or dropped, and the parent's key
 columns, one per column. Column positions never change (there's no
-`ALTER TABLE`), so positions are safe there. It has no index of its own,
-so `find_key_lookup` must skip it.
+`ALTER TABLE`), so positions are safe there. It has no index of its own.
 
 ```c
     char *ref_table;

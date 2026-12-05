@@ -47,8 +47,8 @@ static void write_range(char *out, size_t size, const IndexableConditions *b) {
     }
 }
 
-// e.g. "every row", "PRIMARY KEY (id)" or "index orders_item_expires (item_id
-// =, expires_at >)".
+// e.g. "every row", "index users_pkey (id =)" or "index orders_item_expires
+// (item_id =, expires_at >)".
 static void describe(const Table *table, const Plan *plan, int sorted,
                      char *out, size_t size) {
     const ColumnList *columns = NULL;
@@ -58,13 +58,6 @@ static void describe(const Table *table, const Plan *plan, int sorted,
     switch (plan->kind) {
         case PLAN_SCAN:
             used = (size_t)snprintf(out, size, "every row");
-            break;
-        case PLAN_KEY:
-            columns = &plan->constraint->columns;
-            shown = columns->count;
-            used = (size_t)snprintf(out, size, "%s",
-                                    constraint_kind_name(
-                                        plan->constraint->kind));
             break;
         case PLAN_INDEX:
             columns = &plan->index->columns;
@@ -80,15 +73,12 @@ static void describe(const Table *table, const Plan *plan, int sorted,
         const char *name = table->columns[columns->positions[i]].name;
         char ops[16] = "=";
 
-        if (plan->kind == PLAN_INDEX && i == plan->equal_count) {
+        if (i == plan->equal_count) {
             if (plan->like >= 0) {
                 snprintf(ops, sizeof(ops), "LIKE prefix");
             } else {
                 write_range(ops, sizeof(ops), plan->range);
             }
-        }
-        if (plan->kind == PLAN_KEY) {
-            ops[0] = '\0';  // A key is pinned whole, by =.
         }
         used += (size_t)snprintf(out + used, size - used, "%s%s%s%s",
                                  i > 0 ? ", " : " (", name,
@@ -98,8 +88,7 @@ static void describe(const Table *table, const Plan *plan, int sorted,
         used += (size_t)snprintf(out + used, size - used, ")");
     }
 
-    // At most one row needs no order, so a key plan says nothing.
-    if (sorted && plan->kind != PLAN_KEY && used < size) {
+    if (sorted && used < size) {
         snprintf(out + used, size - used, "%s",
                  plan->ordering == ORDERING_NONE ? ", then sort"
                  : plan->ordering == ORDERING_BACKWARDS

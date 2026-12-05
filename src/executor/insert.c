@@ -85,7 +85,7 @@ static int check_values(const Table *table, const Value *values, Error *error) {
 
 int execute_insert(Database *db, const Statement *stmt,
                    const ParamList *params, Result *result, Error *error) {
-    Table *table = resolve_table(db, stmt->table_name, error);
+    Table *table = resolve_table_to_change(db, stmt->table_name, error);
 
     if (!table) {
         return 0;
@@ -108,9 +108,14 @@ int execute_insert(Database *db, const Statement *stmt,
     // key with a NULL is never found, as it can't clash.
     for (size_t i = 0; i < table->constraint_count; i++) {
         const Constraint *constraint = &table->constraints[i];
-        size_t other;
+        ItemPointer other;
+        int found;
 
-        if (table_find_key(table, constraint, values, &other)) {
+        if (!table_find_key(table, constraint, values, &found, &other,
+                            error)) {
+            return 0;
+        }
+        if (found) {
             return fail_duplicate(table, constraint, values, error);
         }
     }
@@ -130,8 +135,10 @@ int execute_insert(Database *db, const Statement *stmt,
         }
     }
 
-    if (!table_append_row(table, values)) {
-        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+    ItemPointer address;
+
+    if (!table_insert_row(table, values, &address, error)) {
+        return 0;
     }
 
     result->changed = 1;

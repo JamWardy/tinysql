@@ -50,13 +50,6 @@ int where_resolve(ExprContext *ctx, int has_where, int root, Filter *filter,
     return 1;
 }
 
-static int compare_positions(const void *a, const void *b) {
-    size_t x = *(const size_t *)a;
-    size_t y = *(const size_t *)b;
-
-    return (x > y) - (x < y);
-}
-
 // Whether key's leading columns differ from the values the WHERE pins them to
 // with =, in probe: then the walk has left those entries.
 static int outside_equal_values(const Plan *plan, const Value *key,
@@ -206,16 +199,69 @@ static void free_bounds(Bounds *bounds) {
     }
 }
 
+
+int row_list_fetch(const RowList *rows, size_t i, Row *out, Error *error) {
+    return table_fetch_row(rows->table, rows->addresses[i], out, error);
+}
+
+// Whether the row at address matches; with no filter, without reading it.
+static int address_matches(const Table *table, ItemPointer address,
+                           const Filter *filter, int *matches, Error *error) {
+    Row row;
+
+    if (!filter) {
+        *matches = 1;
+        return 1;
+    }
+    if (!table_fetch_row(table, address, &row, error)) {
+        return 0;
+    }
+
+    int ok = row_matches(&row, filter, matches, error);
+    row_free(&row);
+    return ok;
+}
+
+// Rows matched so far, growing as they're found.
+typedef struct {
+    RowList *list;
+    size_t capacity;
+} Collected;
+
+static int keep(Collected *collected, ItemPointer address, Error *error) {
+    RowList *list = collected->list;
+
+    if (list->count == collected->capacity) {
+        size_t capacity = collected->capacity == 0 ? 64
+                                                   : collected->capacity * 2;
+        ItemPointer *grown = realloc(list->addresses,
+                                     capacity * sizeof(*grown));
+
+        if (!grown) {
+            return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+        }
+        list->addresses = grown;
+        collected->capacity = capacity;
+    }
+    list->addresses[list->count++] = address;
+    return 1;
+}
+
+static int compare_addresses(const void *a, const void *b) {
+    return item_pointer_compare(a, b);
+}
+
 // Walks the range of plan's index from probe's pinned values and bounds,
 // keeping the rows the whole WHERE matches, in index order if in_order and
 // stopping once there are stop_after, or else in table order.
 static int walk_index(const Table *table, const Filter *filter,
                       const Plan *plan, Value *probe, const Bounds *bounds,
-                      int in_order, size_t stop_after, PositionList *out,
+                      int in_order, size_t stop_after, Collected *out,
                       Error *error) {
     const TreeIndex *index = plan->index;
     size_t k = plan->equal_count;
     BTreeCursor cursor;
+    int ok;
 
     // Start at the end of the range the walk begins from: the first entry
     // with the pinned columns, past the bound there if there is one.
@@ -224,56 +270,49 @@ static int walk_index(const Table *table, const Filter *filter,
     if (backwards) {
         if (bounds->has_upper) {
             probe[k] = bounds->upper;
-            btree_seek_last(&index->tree, probe, k + 1,
-                            bounds->upper_inclusive, &cursor);
+            ok = btree_seek_last(&index->tree, probe, k + 1,
+                                 bounds->upper_inclusive, &cursor, error);
         } else {
-            btree_seek_last(&index->tree, probe, k, 1, &cursor);
+            ok = btree_seek_last(&index->tree, probe, k, 1, &cursor, error);
         }
     } else if (bounds->has_lower) {
         probe[k] = bounds->lower;
-        btree_seek_first(&index->tree, probe, k + 1, bounds->lower_inclusive,
-                         &cursor);
+        ok = btree_seek_first(&index->tree, probe, k + 1,
+                              bounds->lower_inclusive, &cursor, error);
     } else {
-        btree_seek_first(&index->tree, probe, k, 1, &cursor);
+        ok = btree_seek_first(&index->tree, probe, k, 1, &cursor, error);
     }
 
-    while (btree_cursor_valid(&cursor) && out->count < stop_after) {
+    while (ok && btree_cursor_valid(&cursor) &&
+           out->list->count < stop_after) {
         const Value *key = btree_cursor_key(&cursor);
-        size_t row = btree_cursor_row(&cursor);
+        ItemPointer row = btree_cursor_row(&cursor);
         int matches;
 
         if (backwards ? before_range(plan, key, probe, bounds)
                       : after_range(plan, key, probe, bounds)) {
             break;
         }
-        if (!row_matches(&table->rows[row], filter, &matches, error)) {
-            return 0;
-        }
-        if (matches) {
-            out->positions[out->count++] = row;
-        }
-
-        if (backwards) {
-            btree_cursor_prev(&cursor);
-        } else {
-            btree_cursor_next(&cursor);
-        }
+        ok = address_matches(table, row, filter, &matches, error) &&
+             (!matches || keep(out, row, error)) &&
+             (backwards ? btree_cursor_prev(&cursor, error)
+                        : btree_cursor_next(&cursor, error));
     }
+    btree_cursor_close(&cursor);
 
-    // positions may be NULL with no rows, which qsort doesn't allow.
-    if (!in_order && out->count > 1) {
-        qsort(out->positions, out->count, sizeof(*out->positions),
-              compare_positions);
+    // addresses may be NULL with no rows, which qsort doesn't allow.
+    if (ok && !in_order && out->list->count > 1) {
+        qsort(out->list->addresses, out->list->count, sizeof(ItemPointer),
+              compare_addresses);
     }
-    return 1;
+    return ok;
 }
 
-// Walks plan's range of its index, as walk_index does. out->positions has
-// room for every row.
+// Walks plan's range of its index, as walk_index does.
 static int collect_from_index(const Table *table, const Filter *filter,
                               const CandidatePlans *candidates,
                               const Plan *plan, int in_order,
-                              size_t stop_after, PositionList *out,
+                              size_t stop_after, Collected *out,
                               Error *error) {
     const TreeIndex *index = plan->index;
     Value probe[MAX_COLUMNS];
@@ -296,34 +335,39 @@ static int collect_from_index(const Table *table, const Filter *filter,
     return ok;
 }
 
-// A NULL finds nothing.
-static int find_by_key(const Table *table, const Filter *filter,
-                       const CandidatePlans *candidates, const Plan *plan,
-                       size_t *row, int *found, Error *error) {
-    const ColumnList *key = &plan->constraint->columns;
-    Value values[MAX_COLUMNS];  // Laid out like a row; only the key's set.
+static int collect_by_scan(const Table *table, const Filter *filter,
+                           Collected *out, Error *error) {
+    TableScan scan;
+    int found = 1;
 
-    for (size_t i = 0; i < key->count; i++) {
-        size_t column = key->positions[i];
-        int none = 0;
+    if (!table_scan_begin(table, &scan, error)) {
+        return 0;
+    }
+    while (found) {
+        ItemPointer address;
+        int matches;
 
-        if (!evaluate_bound(filter, candidates->indexable[column].equal,
-                            &values[column], &none, error)) {
+        if (!table_scan_next(&scan, &found, &address, error)) {
+            return 0;
+        }
+        if (found &&
+            (!address_matches(table, address, filter, &matches, error) ||
+             (matches && !keep(out, address, error)))) {
             return 0;
         }
     }
-
-    *found = table_find_key(table, plan->constraint, values, row);
     return 1;
 }
 
-// Fills out with the positions of the rows filter matches, by the plan
-// choose_plan picks for order: in its order, setting *in_order, if the plan
-// gives it, and then only up to its LIMIT; otherwise in table order.
-static int collect(const Table *table, const Filter *filter,
-                   const RowOrder *order, PositionList *out, int *in_order,
-                   Error *error) {
+int where_collect_rows(const Table *table, const Filter *filter,
+                       const RowOrder *order, RowList *out, int *in_order,
+                       Error *error) {
     CandidatePlans candidates;
+    Collected collected = { out, 0 };
+
+    out->table = table;
+    out->addresses = NULL;
+    out->count = 0;
 
     choose_plan(table, filter, order, &candidates);
 
@@ -332,94 +376,25 @@ static int collect(const Table *table, const Filter *filter,
     int ok = 1;
 
     *in_order = candidates.sorted && plan->ordering != ORDERING_NONE;
-    if (*in_order && order->has_limit &&
-        (unsigned long long)order->limit < table->row_count) {
+    if (*in_order && order->has_limit) {
         stop_after = (size_t)order->limit;
     }
 
-    out->positions = malloc(table->row_count * sizeof(*out->positions));
-    out->count = 0;
-
-    // malloc(0) may return NULL, which isn't a failure.
-    if (!out->positions && table->row_count > 0) {
-        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
-    }
-
+    // Every plan finds possible rows; the whole WHERE decides which match.
     switch (plan->kind) {
         case PLAN_SCAN:
-            for (size_t r = 0; r < table->row_count; r++) {
-                out->positions[out->count++] = r;
-            }
+            ok = collect_by_scan(table, filter, &collected, error);
             break;
-        case PLAN_KEY: {
-            size_t r;
-            int found;
-
-            ok = find_by_key(table, filter, &candidates, plan, &r, &found,
-                             error);
-            if (ok && found) {
-                out->positions[out->count++] = r;
-            }
-            break;
-        }
         case PLAN_INDEX:
-            // It checks the WHERE as it walks, to stop early.
-            if (!collect_from_index(table, filter, &candidates, plan,
-                                    *in_order, stop_after, out, error)) {
-                free(out->positions);
-                return 0;
-            }
-            return 1;
-    }
-
-    // Every plan finds possible rows; the whole WHERE decides which match.
-    size_t kept = 0;
-    int matches;
-
-    for (size_t i = 0; i < out->count && ok; i++) {
-        size_t r = out->positions[i];
-
-        ok = row_matches(&table->rows[r], filter, &matches, error);
-        if (ok && matches) {
-            out->positions[kept++] = r;
-        }
+            ok = collect_from_index(table, filter, &candidates, plan,
+                                    *in_order, stop_after, &collected, error);
+            break;
     }
 
     if (!ok) {
-        free(out->positions);
-        return 0;
+        free(out->addresses);
+        out->addresses = NULL;
+        out->count = 0;
     }
-    out->count = kept;
-    return 1;
-}
-
-int where_collect_positions(const Table *table, const Filter *filter,
-                            PositionList *out, Error *error) {
-    int in_order;
-
-    return collect(table, filter, NULL, out, &in_order, error);
-}
-
-int where_collect_rows(const Table *table, const Filter *filter,
-                       const RowOrder *order, RowList *out, int *in_order,
-                       Error *error) {
-    PositionList matched;
-
-    if (!collect(table, filter, order, &matched, in_order, error)) {
-        return 0;
-    }
-
-    out->rows = malloc(matched.count * sizeof(*out->rows));
-    if (!out->rows && matched.count > 0) {
-        free(matched.positions);
-        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
-    }
-
-    for (size_t i = 0; i < matched.count; i++) {
-        out->rows[i] = &table->rows[matched.positions[i]];
-    }
-    out->count = matched.count;
-
-    free(matched.positions);
-    return 1;
+    return ok;
 }

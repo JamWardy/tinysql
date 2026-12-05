@@ -1,21 +1,24 @@
 #ifndef TINYSQL_TABLE_H
 #define TINYSQL_TABLE_H
 
+// The database: its pages (bufpool.h), and the schema read from its catalogue
+// tables, as Postgres's relcache holds it. The catalogue is what's true; a
+// Database's Tables are only a copy, read again whenever the catalogue changes
+// or a transaction ends without saving.
+//
+// A Table * and anything in it is valid only until the next statement that
+// creates or drops a table or index, or ANALYZE, COMMIT or ROLLBACK.
+
 #include <stddef.h>
 #include <stdint.h>
 
 #include "btree.h"
-#include "index.h"
+#include "error.h"
 #include "parser.h"  // For DataType, ColumnDef and ConstraintKind.
+#include "storage/bufpool.h"
+#include "storage/heap.h"
+#include "storage/page.h"
 #include "value.h"
-
-// Ownership: a Database owns its Tables, and a Table owns every string and
-// array reachable from it. Functions that take strings or Values copy them.
-//
-// Arrays move when they grow or shrink, so a Table * is valid only until the
-// next database_create_table or database_drop_table, and a Row * only until the
-// next table_append_row or table_delete_row on its table. Indexes hold row
-// positions, not pointers.
 
 typedef struct {
     char *name;
@@ -23,6 +26,7 @@ typedef struct {
     int not_null;  // 1 for NOT NULL; the executor keeps NULLs out.
 } Column;
 
+// A row read from a table, which owns its values' text.
 typedef struct {
     Value *values;
     size_t count;  // Always the table's column_count.
@@ -34,16 +38,26 @@ typedef struct {
     size_t count;
 } ColumnList;
 
-// A PRIMARY KEY or UNIQUE key. A UNIQUE key with a NULL in any column isn't
-// checked, as in standard SQL, and its row stays out of the index.
+// Per table, from CREATE INDEX, not counting keys' own.
+#define MAX_INDEXES 16
+
+// A B-tree index: a key's own, or one from CREATE INDEX. Each entry holds a
+// row's values in columns, and its address.
+typedef struct {
+    char *name;
+    Oid oid;
+    ColumnList columns;
+    BTree tree;  // tree.name is name.
+    int unique;  // A key's.
+} TreeIndex;
+
+// A PRIMARY KEY or UNIQUE key. A key with a NULL in any column isn't checked,
+// as in standard SQL.
 typedef struct {
     ConstraintKind kind;
     ColumnList columns;  // In key order.
-    Index rows_by_key;   // Each row's position, under its key's hash.
+    size_t index;        // Its B-tree, in the table's indexes.
 } Constraint;
-
-// Per table, from CREATE INDEX.
-#define MAX_INDEXES 16
 
 #define MAX_COMMON_VALUES 10
 #define HISTOGRAM_BUCKETS 20
@@ -67,60 +81,79 @@ typedef struct {
     size_t histogram_count;
 } ColumnStats;
 
-// From CREATE INDEX: an entry per row, keyed by copies of its values in
-// columns.
 typedef struct {
     char *name;
-    ColumnList columns;
-    BTree tree;
-} TreeIndex;
+    Oid oid;
+    BufferPool *pool;  // The database's.
+    int catalogue;     // 1 for a pg_ table, which only TinySQL changes.
 
-typedef struct {
-    char *name;
     Column *columns;
     size_t column_count;
 
-    Constraint *constraints;  // NULL when there are none.
+    Constraint constraints[MAX_KEYS];
     size_t constraint_count;
 
-    TreeIndex indexes[MAX_INDEXES];  // In the order they were created.
+    // Keys' indexes and CREATE INDEX's, each kind in the order made.
+    TreeIndex indexes[MAX_KEYS + MAX_INDEXES];
     size_t index_count;
-
-    Row *rows;
-    size_t row_count;
-    size_t row_capacity;
 
     // 1 if INSERT chooses IDs for the PRIMARY KEY, which is then one INT
     // column.
     int autoincrement;
+    Oid sequence;         // Its sequence, with autoincrement.
+    char *sequence_name;  // The sequence's, or NULL.
 
     // The highest ID the key has had, given or chosen, so a deleted row's ID is
     // never chosen again. 0 without autoincrement.
     long long last_id;
 
+    size_t row_count;        // pg_class's reltuples.
+    ItemPointer class_row;   // Its row in pg_class.
+
     ColumnStats *stats;  // One per column from ANALYZE, or NULL before it.
 } Table;
 
+typedef enum {
+    TRANSACTION_NONE,
+    TRANSACTION_OPEN,    // Between BEGIN and COMMIT or ROLLBACK.
+    TRANSACTION_FAILED   // A statement in it failed; only its end is allowed.
+} TransactionState;
+
 typedef struct {
-    Table *tables;
+    Oid *oids;
+    size_t count;
+    size_t capacity;
+} OidList;
+
+typedef struct {
+    char *dir;  // NULL for a database held only in memory.
+    BufferPool pool;
+
+    Table *tables;  // The catalogue tables, then the rest, by oid.
     size_t count;
     size_t capacity;
 
-    int in_transaction;  // 1 between BEGIN and COMMIT or ROLLBACK.
-    int unsaved;         // 1 if a change failed to save to the file.
+    TransactionState transaction;
+    int unsaved;               // A change failed to save, so is only in pool.
+    int commit_partly_written; // A failed COMMIT wrote some pages.
+    OidList created;           // Files deleted if the transaction rolls back.
+    OidList dropped;           // Files deleted when it commits.
 } Database;
 
-void database_init(Database *db);
+// ---- Opening ----
 
-void database_free(Database *db);
+// Opens the database in dir, making the directory and its catalogue if it's
+// missing or empty, or one held only in memory if dir is NULL. pool_pages is
+// the buffer pool's size. A file from TinySQL's older single-file format fails,
+// saying to convert it. On failure db needs no database_close.
+int database_open(Database *db, const char *dir, size_t pool_pages,
+                  Error *error);
+
+void database_close(Database *db);
+
+// ---- The schema ----
 
 Table *database_lookup_table(const Database *db, const char *name);
-
-// Doesn't check for duplicate table or column names; the executor does.
-Table *database_create_table(Database *db, const char *name,
-                             const ColumnDef *columns, size_t column_count);
-
-void database_drop_table(Database *db, Table *table);
 
 // Sets *table and *index to the positions of the index's table in db and of the
 // index in its table.
@@ -129,56 +162,90 @@ int database_find_index(const Database *db, const char *name,
 
 int table_lookup_column(const Table *table, const char *name, size_t *index);
 
-// columns must be valid, distinct positions. PRIMARY KEY also makes its columns
-// NOT NULL. The table must have no rows: nothing checks existing rows against
-// it.
-int table_add_constraint(Table *table, ConstraintKind kind,
-                         const ColumnList *columns);
-
 // The PRIMARY KEY's one column, if the table chooses IDs.
 int table_autoincrement_column(const Table *table, size_t *column);
 
-// Builds it from every row. columns must be valid, distinct positions; the
-// executor checks the name is free and the table has room.
-int table_add_index(Table *table, const char *name,
-                    const ColumnList *columns);
+// A new table, with an index for each key and a sequence if autoincrement.
+// The executor has checked the names are free and the keys valid.
+typedef struct {
+    ConstraintKind kind;
+    ColumnList columns;
+} KeySpec;
 
-void table_drop_index(Table *table, size_t index);
+int database_create_table(Database *db, const char *name,
+                          const ColumnDef *columns, size_t column_count,
+                          const KeySpec *keys, size_t key_count,
+                          int autoincrement, Error *error);
 
-// Replaces the table's statistics with stats, one per column, which the
-// table takes over.
-void table_set_stats(Table *table, ColumnStats *stats);
+// With its indexes, sequence and statistics. Its files go at COMMIT.
+int database_drop_table(Database *db, Table *table, Error *error);
+
+// Builds it from every row. The executor checks the name is free and the table
+// has room.
+int database_create_index(Database *db, Table *table, const char *name,
+                          const ColumnList *columns, Error *error);
+
+// Not a key's; the executor refuses those.
+int database_drop_index(Database *db, Table *table, size_t index,
+                        Error *error);
+
+// Replaces the statistics of the tables in pg_statistic with stats, one array
+// per table, each one per column, which this takes over.
+int database_set_stats(Database *db, Table *const *tables,
+                       ColumnStats **stats, size_t count, Error *error);
 
 // Frees the copies the column_count stats hold, and the array.
 void stats_free(ColumnStats *stats, size_t column_count);
-
-// Uses the key's index. A key with a NULL is never found.
-//
-// Here and in key_has_null, key_hash and key_equal, values is laid out like a
-// row and only the key's columns are read, so a key can be checked straight
-// from a row, or from values about to be inserted.
-int table_find_key(const Table *table, const Constraint *constraint,
-                   const Value *values, size_t *row);
 
 int column_list_has(const ColumnList *list, size_t column);
 
 int key_has_null(const ColumnList *key, const Value *values);
 
-// None of the key's values may be NULL.
-uint64_t key_hash(const ColumnList *key, const Value *values);
+// ---- Rows ----
 
-int key_equal(const ColumnList *key, const Value *a, const Value *b);
+void row_free(Row *row);
 
-// Copies values, which the caller has checked: each NULL or of its column's
-// type, with no key already in the table. Updates every index, and last_id.
-int table_append_row(Table *table, const Value *values);
+int table_fetch_row(const Table *table, ItemPointer address, Row *out,
+                    Error *error);
 
-// Copies value, which the caller has checked. Doesn't check keys, as they may
-// clash partway through an UPDATE. Updates every index, and last_id.
-int table_set_value(Table *table, size_t row, size_t column,
-                    const Value *value);
+// values are laid out like a row and checked by the caller: each NULL or of its
+// column's type, with no key already in the table. Updates every index,
+// reltuples and last_id.
+int table_insert_row(Table *table, const Value *values, ItemPointer *out,
+                     Error *error);
 
-// Later rows move down one place, keeping their order.
-void table_delete_row(Table *table, size_t index);
+// Replaces the row with values, which the caller has checked as for an
+// insert, but whose keys may clash with rows still to be updated. The row may
+// move: *out is its address now.
+int table_update_row(Table *table, ItemPointer address, const Value *values,
+                     ItemPointer *out, Error *error);
+
+int table_delete_row(Table *table, ItemPointer address, Error *error);
+
+// Through the key's index. A key with a NULL is never found.
+int table_find_key(const Table *table, const Constraint *constraint,
+                   const Value *values, int *found, ItemPointer *row,
+                   Error *error);
+
+// Every row's address, in the table's order.
+typedef HeapScan TableScan;
+
+int table_scan_begin(const Table *table, TableScan *scan, Error *error);
+int table_scan_next(TableScan *scan, int *found, ItemPointer *row,
+                    Error *error);
+
+// ---- Transactions ----
+
+// Writes every changed page, then deletes the files of what was dropped.
+// Fails, with the transaction left open, if a write fails.
+int database_commit(Database *db, Error *error);
+
+// Throws away every change since the last commit, and the files made since,
+// then reads the schema again. Without a directory, changes can't be thrown
+// away, so stay.
+int database_rollback(Database *db, Error *error);
+
+// Reads the schema again from the catalogue tables.
+int database_reload(Database *db, Error *error);
 
 #endif

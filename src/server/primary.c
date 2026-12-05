@@ -1,6 +1,8 @@
 #include "internal.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "storage/transaction.h"
 
@@ -30,64 +32,149 @@ static void drop_replicas(Server *server, const char *why) {
     }
 }
 
-static int read_file(const char *path, Buffer *out, Error *error) {
-    unsigned char chunk[65536];
-    size_t count;
-    FILE *file = fopen(path, "rb");
+// Queue more once the socket has taken all but this much, so the next chunk
+// is ready before it's needed.
+#define SNAPSHOT_LOW_WATER (4 * SNAPSHOT_CHUNK)
 
-    if (!file) {
-        return fail(error, ERROR_IO, "cannot open '%s'", path);
+void snapshot_free(Snapshot *snapshot) {
+    if (!snapshot) {
+        return;
     }
+    if (snapshot->current) {
+        fclose(snapshot->current);
+    }
+    dir_remove(snapshot->dir);
+    free(snapshot->dir);
+    file_names_free(&snapshot->files);
+    buffer_free(&snapshot->held);
+    free(snapshot);
+}
 
-    buffer_init(out);
-    while ((count = fread(chunk, 1, sizeof(chunk), file)) > 0) {
-        if (!buffer_append(out, chunk, count)) {
-            fclose(file);
-            buffer_free(out);
-            return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+// A copy of the database's files beside it, named "<dir>.snapshot.<n>".
+static Snapshot *take_snapshot(Server *server, Error *error) {
+    Snapshot *snapshot = calloc(1, sizeof(*snapshot));
+    size_t size = strlen(server->path) + 32;
+
+    if (!snapshot || !(snapshot->dir = malloc(size))) {
+        free(snapshot);
+        fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+        return NULL;
+    }
+    snprintf(snapshot->dir, size, "%s.snapshot.%u", server->path,
+             server->snapshots_taken++);
+    buffer_init(&snapshot->held);
+
+    // One left by a primary that stopped mid-way would make mkdir fail.
+    dir_remove(snapshot->dir);
+    if (!dir_copy(server->path, snapshot->dir, error)) {
+        free(snapshot->dir);
+        free(snapshot);
+        return NULL;
+    }
+    if (!dir_list(snapshot->dir, &snapshot->files, error)) {
+        dir_remove(snapshot->dir);
+        free(snapshot->dir);
+        free(snapshot);
+        return NULL;
+    }
+    return snapshot;
+}
+
+// Queues the next chunk of the snapshot: a file's name as it starts, its
+// bytes, and the end once every file is sent. Returns 0 when there's no more.
+static int queue_chunk(Snapshot *snapshot, Buffer *out, Error *error) {
+    unsigned char chunk[SNAPSHOT_CHUNK];
+
+    if (!snapshot->current) {
+        if (snapshot->next == snapshot->files.count) {
+            return 0;
         }
+
+        const char *name = snapshot->files.names[snapshot->next];
+        char *path = path_join(snapshot->dir, name);
+
+        snapshot->current = path ? fopen(path, "rb") : NULL;
+        free(path);
+        if (!snapshot->current) {
+            return fail(error, ERROR_IO, "cannot read the snapshot's '%s'",
+                        name);
+        }
+        return protocol_write_snapshot_file(out, name) ||
+               fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
     }
 
-    int failed = ferror(file);
-    fclose(file);
-    if (failed) {
-        buffer_free(out);
-        return fail(error, ERROR_IO, "error reading '%s'", path);
+    size_t count = fread(chunk, 1, sizeof(chunk), snapshot->current);
+    if (count == 0) {
+        int failed = ferror(snapshot->current);
+
+        fclose(snapshot->current);
+        snapshot->current = NULL;
+        snapshot->next++;
+        return failed ? fail(error, ERROR_IO, "cannot read the snapshot")
+                      : 1;
     }
-    return 1;
+    return protocol_write_snapshot_data(out, chunk, count) ||
+           fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+}
+
+void snapshot_refill(Server *server, Connection *conn) {
+    Snapshot *snapshot = conn->snapshot;
+    Error error;
+
+    if (!snapshot) {
+        return;
+    }
+
+    while (conn->out.length < SNAPSHOT_LOW_WATER) {
+        error.message[0] = '\0';
+        if (queue_chunk(snapshot, &conn->out, &error)) {
+            continue;
+        }
+        if (error.message[0] != '\0') {
+            fprintf(stderr, "tinysql-server: dropped a replica: %s\n",
+                    error.message);
+            close_connection(server, conn);
+            return;
+        }
+
+        // Every file is queued: then the end, and what's committed since.
+        if (!protocol_write_snapshot_done(&conn->out) ||
+            !buffer_append(&conn->out, snapshot->held.data,
+                           snapshot->held.length)) {
+            fprintf(stderr, "tinysql-server: dropped a replica: out of "
+                            "memory\n");
+            close_connection(server, conn);
+            return;
+        }
+        fprintf(stderr, "tinysql-server: sent a replica %zu files\n",
+                snapshot->files.count);
+        snapshot_free(snapshot);
+        conn->snapshot = NULL;
+        return;
+    }
 }
 
 void serve_replicate(Server *server, Connection *conn) {
     unsigned char type;
     size_t body_length;
-    Buffer file;
     Error error;
 
     (void)protocol_next_frame(&conn->in, PROTOCOL_MAX_BODY, &type,
                               &body_length);
     buffer_consume(&conn->in, PROTOCOL_HEADER_SIZE + body_length);
 
-    // No transaction is open, as 'R' waits like a query, so saving makes the
-    // file hold exactly what's committed, including a change whose own save
-    // failed.
-    if (!transaction_autocommit(server->db, server->path, &error) ||
-        !read_file(server->path, &file, &error)) {
+    // No transaction is open, as 'R' waits like a query, so after saving any
+    // change whose own save failed, the files hold exactly what's committed.
+    if (!transaction_save_unsaved(server->db, &error) ||
+        !(conn->snapshot = take_snapshot(server, &error))) {
         fprintf(stderr, "tinysql-server: cannot send a snapshot: %s\n",
                 error.message);
         send_last_error(server, conn, &error);
         return;
     }
 
-    if (!protocol_write_snapshot(&conn->out, &file)) {
-        buffer_free(&file);
-        close_connection(server, conn);
-        return;
-    }
-
-    fprintf(stderr, "tinysql-server: a replica connected; sent a %zu-byte "
-                    "snapshot\n", file.length);
-    buffer_free(&file);
     conn->state = CONNECTION_REPLICA;
+    snapshot_refill(server, conn);
 }
 
 void record_change(Server *server, const Query *query) {
@@ -121,9 +208,11 @@ void send_unit(Server *server) {
         if (conn->state != CONNECTION_REPLICA) {
             continue;
         }
-        if (!protocol_write_unit(&conn->out, &unit->statements,
-                                 unit->count) ||
-            conn->out.length > MAX_REPLICA_BACKLOG) {
+        // One still getting its snapshot gets the unit after it.
+        Buffer *out = conn->snapshot ? &conn->snapshot->held : &conn->out;
+
+        if (!protocol_write_unit(out, &unit->statements, unit->count) ||
+            out->length > MAX_REPLICA_BACKLOG) {
             fprintf(stderr, "tinysql-server: dropped a replica: too far "
                             "behind\n");
             close_connection(server, conn);

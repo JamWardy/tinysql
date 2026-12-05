@@ -16,9 +16,9 @@ helper. Prefer these to the raw calls.
 | `copy_text` | `src/text.h` | `strlen`, `memcpy` | Copy a string into a fixed-size array |
 | `copy_slice` | `src/text.h` | `memcpy` | Copy part of a string, e.g. one word, into a fixed-size array |
 | `copy_string` | `src/text.c` | `malloc`, `memcpy` | Copy a string onto the heap (C11 has no `strdup`) |
-| `read_fail` | `src/storage/persist.c` | `vsnprintf` | `fail` for the loader, which keeps its error buffer in a `Reader` |
-| `make_temp_path` | `src/storage/persist.c` | `malloc`, `memcpy` | Build `path` + `".tmp"` for saving |
-| `discard_temp` | `src/storage/persist.c` | `remove`, `free` | Clean up after a failed save |
+| `read_fail` | `src/storage/convert.c` | `vsnprintf` | `fail` for reading an old file, which keeps its error buffer in a `Reader` |
+| `text_add` | `src/storage/catalog.c` | `vsnprintf`, `realloc` | Add formatted text to a string that grows, for the catalogue's lists |
+| `path_join` | `src/server/files.c` | `malloc`, `snprintf` | Build `dir` + `"/"` + `name` |
 
 ## Patterns that make the calls look strange
 
@@ -49,20 +49,21 @@ helper. Prefer these to the raw calls.
 | `puts(s)` | Prints `s` and a newline. | `commands.c`, `main.c`, `input.c` |
 | `putchar(c)` | Prints one character. | `print.c`, `commands.c` |
 | `snprintf(buf, size, format, ...)` | `printf` into `buf` instead of the terminal. Writes at most `size - 1` characters plus `'\0'`, cutting the text short if needed. Returns the length the full text *would* have had. | `executor/common.c`, `executor/expr.c`, `executor/schema.c`, `parser/common.c`, `print.c` |
-| `vsnprintf(buf, size, format, args)` | `snprintf` taking a `va_list` instead of `...`. It's how one variadic function passes its arguments on to another. | `error.c`, `persist.c`, `parser/deparse.c` |
+| `vsnprintf(buf, size, format, args)` | `snprintf` taking a `va_list` instead of `...`. It's how one variadic function passes its arguments on to another. | `error.c`, `storage/convert.c`, `storage/catalog.c`, `parser/deparse.c` |
 | `fgets(buf, size, stream)` | Reads one line, including its `'\n'`, into `buf`. Stops early if `buf` fills up, leaving the rest of the line unread. Returns `NULL` at end of input. | `input.c` |
 | `getchar()` | Reads one character from stdin. Returns `EOF` at end of input, so the result is an `int`, not a `char`. | `input.c` |
 | `fflush(stream)` | Sends buffered output now. The `sql> ` prompt has no newline, so without this it might not appear before we wait for input. | `input.c` |
-| `fopen(path, mode)` | Opens a file and returns a `FILE *`, or `NULL` with `errno` set. Mode `"rb"` reads, `"wb"` creates or empties then writes. The `b` means binary: bytes are left exactly as they are. | `persist.c` |
-| `fclose(file)` | Closes a file. It also writes out anything still buffered, so it can fail too. | `persist.c` |
-| `fread(buf, 1, n, file)` | Reads `n` bytes. Returns how many it got, which is fewer at end of file or on an error. | `persist.c` |
-| `fwrite(buf, 1, n, file)` | Writes `n` bytes. | `persist.c` |
-| `fputc(c, file)` | Writes one byte. | `persist.c` |
-| `fseek(file, offset, whence)` | Moves the read position, to the end with `SEEK_END` or the start with `SEEK_SET`. | `persist.c` |
-| `ftell(file)` | Returns the read position. After seeking to the end, that's the file's size. | `persist.c` |
-| `ferror(file)` | Nonzero if any earlier read or write on `file` failed. Save writes everything, then checks this once. | `persist.c` |
-| `rename(old, new)` | Renames a file, replacing `new` if it exists. Save writes to `x.db.tmp`, then renames it to `x.db` so the swap happens in one step. | `persist.c` |
-| `remove(path)` | Deletes a file. | `persist.c` |
+| `fopen(path, mode)` | Opens a file and returns a `FILE *`, or `NULL` with `errno` set. Mode `"rb"` reads, `"wb"` creates or empties then writes. The `b` means binary: bytes are left exactly as they are. | `storage/convert.c`, `storage/table.c`, `server/` |
+| `fclose(file)` | Closes a file. It also writes out anything still buffered, so it can fail too. | `storage/convert.c`, `storage/table.c`, `server/` |
+| `fread(buf, 1, n, file)` | Reads `n` bytes. Returns how many it got, which is fewer at end of file or on an error. | `storage/convert.c`, `server/` |
+| `fwrite(buf, 1, n, file)` | Writes `n` bytes. | `server/` |
+| `fseek(file, offset, whence)` | Moves the read position, to the end with `SEEK_END` or the start with `SEEK_SET`. | `storage/convert.c` |
+| `ftell(file)` | Returns the read position. After seeking to the end, that's the file's size. | `storage/convert.c` |
+| `ferror(file)` | Nonzero if any earlier read or write on `file` failed. A copy writes everything, then checks this once. | `server/` |
+| `rename(old, new)` | Renames a file or directory. A replica renames a snapshot's folder over its database's, so the swap happens in one step. | `server/replica.c` |
+
+The pages themselves are read and written with POSIX's `pread` and
+`pwrite`, which aren't in the C library (`storage/relfile.c`).
 
 `stdin`, `stdout` and `stderr` are the three streams every program starts
 with: keyboard input, normal output and error output. `EOF` is the
@@ -88,26 +89,29 @@ you. The codes we use:
 
 | Function | What it does | Used in |
 |---|---|---|
-| `strlen(s)` | Counts the characters before the `'\0'`. | `input.c`, `persist.c`, `print.c`, `table.c`, `text.c` |
-| `strcmp(a, b)` | Compares two strings: 0 if equal, negative if `a` sorts first, positive if `b` does. Always compare the result with 0; `if (strcmp(a, b))` means "if *different*". | `executor/common.c`, `executor/schema.c`, `commands.c`, `persist.c`, `table.c` |
+| `strlen(s)` | Counts the characters before the `'\0'`. | `input.c`, `print.c`, `storage/`, `text.c` |
+| `strcmp(a, b)` | Compares two strings: 0 if equal, negative if `a` sorts first, positive if `b` does. Always compare the result with 0; `if (strcmp(a, b))` means "if *different*". | `executor/common.c`, `executor/schema.c`, `commands.c`, `storage/` |
 | `strncmp(a, b, n)` | `strcmp` on at most the first `n` characters. | `tokeniser.c`, for two-character operators such as `<=` |
-| `memcpy(dest, src, n)` | Copies `n` bytes. Doesn't care about `'\0'`, so it works on any data. `dest` and `src` mustn't overlap. | `text.c`, `table.c`, `persist.c`, `input.c`, `executor/update.c` |
-| `memmove(dest, src, n)` | `memcpy` that's safe when they overlap. Used to shift array elements down one place after a removal. | `table.c` |
-| `memset(p, 0, n)` | Sets `n` bytes to zero, e.g. to clear a struct. | `table.c`, `persist.c` |
-| `memcmp(a, b, n)` | `strcmp` for raw bytes: compares exactly `n` bytes, ignoring `'\0'`. | `persist.c`, to check a file starts with `TSQL` |
-| `memchr(p, c, n)` | Finds the first byte equal to `c` in the first `n` bytes, or returns `NULL`. | `persist.c`, to reject a `'\0'` inside a stored string |
-| `strerror(errnum)` | The message for an error code, e.g. `"Permission denied"`. | `persist.c` |
+| `memcpy(dest, src, n)` | Copies `n` bytes. Doesn't care about `'\0'`, so it works on any data. `dest` and `src` mustn't overlap. | `text.c`, `storage/`, `input.c`, `executor/update.c` |
+| `memmove(dest, src, n)` | `memcpy` that's safe when they overlap. Used to shift a page's rows, or array elements, after a removal. | `storage/heap.c`, `storage/btree.c` |
+| `memset(p, 0, n)` | Sets `n` bytes to zero, e.g. to clear a struct or a new page. | `storage/` |
+| `memcmp(a, b, n)` | `strcmp` for raw bytes: compares exactly `n` bytes, ignoring `'\0'`. | `storage/`: comparing a key's text in a page, and checking an old file starts with `TSQL` |
+| `memchr(p, c, n)` | Finds the first byte equal to `c` in the first `n` bytes, or returns `NULL`. | `storage/convert.c` and `server/protocol.c`, to reject a `'\0'` inside a string |
+| `strerror(errnum)` | The message for an error code, e.g. `"Permission denied"`. | `storage/`, `server/` |
 
 ## `<stdlib.h>`: heap memory, numbers and sorting
 
 | Function | What it does | Used in |
 |---|---|---|
-| `malloc(n)` | Allocates `n` bytes on the heap. Returns `NULL` if memory ran out. The bytes start with whatever was there before. | `executor/` (`where.c`, `select.c`, `update.c`), `persist.c`, `table.c` |
-| `calloc(count, size)` | Allocates room for `count` items of `size` bytes, all set to zero. | `table.c`, `index.c`, `executor/update.c` |
-| `realloc(p, n)` | Resizes an allocation. It may move the data, so it returns the new address, and on failure it returns `NULL` but leaves `p` as it was. That's why the result goes into a new variable before replacing the old pointer. | `table.c`, `result.c` |
-| `free(p)` | Gives an allocation back. Using `p` afterwards is a bug. `free(NULL)` does nothing. | `executor/` (`where.c`, `select.c`, `update.c`, `delete.c`), `index.c`, `persist.c`, `result.c`, `table.c` |
-| `strtoll(text, end, base)` | Converts text to a `long long`. On overflow it returns the largest value and sets `errno` to `ERANGE`. | `parser/common.c`, `parser/select.c` |
-| `qsort(array, count, size, compare)` | Sorts any array, calling `compare(a, b)` on pairs of elements. `compare` returns negative, 0 or positive like `strcmp`. | `executor/select.c`, for `ORDER BY` |
+| `malloc(n)` | Allocates `n` bytes on the heap. Returns `NULL` if memory ran out. The bytes start with whatever was there before. | `executor/`, `storage/`, `server/` |
+| `calloc(count, size)` | Allocates room for `count` items of `size` bytes, all set to zero. | `storage/`, `executor/analyze.c` |
+| `realloc(p, n)` | Resizes an allocation. It may move the data, so it returns the new address, and on failure it returns `NULL` but leaves `p` as it was. That's why the result goes into a new variable before replacing the old pointer. | `storage/`, `executor/where.c`, `result.c` |
+| `free(p)` | Gives an allocation back. Using `p` afterwards is a bug. `free(NULL)` does nothing. | `executor/`, `storage/`, `server/`, `result.c` |
+| `strtoll(text, end, base)` | Converts text to a `long long`. On overflow it returns the largest value and sets `errno` to `ERANGE`. | `parser/common.c`, `parser/select.c`, `storage/catalog.c` |
+| `strtoull(text, end, base)` | `strtoll` for an `unsigned long long`. | `storage/bufpool.c`, for `--shared-buffers` |
+| `strtod(text, end)` | Converts text to a `double`. | `storage/catalog.c`, for `pg_statistic`'s fractions |
+| `qsort(array, count, size, compare)` | Sorts any array, calling `compare(a, b)` on pairs of elements. `compare` returns negative, 0 or positive like `strcmp`. | `executor/select.c`, for `ORDER BY`, and `storage/` |
+| `bsearch(key, array, count, size, compare)` | Finds `key` in an array `qsort` sorted with the same `compare`, or returns `NULL`. | `executor/update.c` |
 
 `malloc(0)` and `calloc(0, ...)` may return `NULL` without having
 failed, so the code checks for that case where a size can be 0.
@@ -140,7 +144,7 @@ extra arguments. It reads them with:
 | `va_end(args)` | Finishes. Must be called before returning |
 
 You can't pass `...` straight on to `snprintf`, so `fail` passes the
-`va_list` to `vsnprintf` instead. Used in `error.c`, `persist.c` and
+`va_list` to `vsnprintf` instead. Used in `error.c`, `storage/` and
 `parser/deparse.c`.
 
 ## `<errno.h>`: why a call failed
@@ -151,8 +155,9 @@ a particular call, set `errno = 0` just before it. We check:
 
 | Code | Meaning | Where |
 |---|---|---|
-| `ERANGE` | A number didn't fit | After `strtoll` in `parser/` |
-| `ENOENT` | No such file | After `fopen` in `persist.c`: no database file yet, so start empty |
+| `ERANGE` | A number didn't fit | After `strtoll` in `parser/` and `storage/catalog.c` |
+| `ENOENT` | No such file | In `storage/`: no database directory yet, so make one, or no file for a segment, which is past the end |
+| `EINTR` | A signal interrupted the call | After `pread` and `pwrite` in `storage/relfile.c`, which try again |
 
 Read `errno` straight after the call that failed. Another call in
 between, even `remove`, may change it.
@@ -163,8 +168,7 @@ between, even `remove`, may change it.
 and line if `condition` is false. It's for things that can only go wrong
 through a bug in TinySQL, such as an index past the end of an array. It
 isn't for bad input from the user or the file; those get an error
-message. Used in `index.c`, `parser/`, `persist.c`, `table.c` and
-`text.c`.
+message. Used in `parser/`, `storage/` and `text.c`.
 
 ## Types and limits
 
@@ -173,7 +177,7 @@ message. Used in `index.c`, `parser/`, `persist.c`, `table.c` and
 | `size_t` | `<stddef.h>` | An unsigned integer for sizes and counts. It's what `sizeof` and `strlen` give |
 | `NULL` | `<stddef.h>` | The "points nowhere" pointer. Nothing to do with SQL's `NULL`, which a `Value` stores as `TYPE_NULL` |
 | `LLONG_MAX`, `LLONG_MIN` | `<limits.h>` | The largest and smallest `long long`. Arithmetic and `SUM` check against them first, the loader uses `LLONG_MAX` to turn stored integers back into signed ones, and `INSERT` stops choosing IDs at `LLONG_MAX` |
-| `uint64_t` | `<stdint.h>` | An unsigned integer of exactly 64 bits, for the file format and index hashes |
-| `UINT32_MAX` | `<stdint.h>` | The largest 32-bit unsigned value, the most a string length in the file can be |
+| `uint64_t` | `<stdint.h>` | An unsigned integer of exactly 64 bits, for an `INT` in a page |
+| `UINT32_MAX` | `<stdint.h>` | The largest 32-bit unsigned value: the most a stored string's length can be, and the largest oid |
 | `UINT8_MAX` | `<stdint.h>` | The largest 8-bit unsigned value, the most constraints a table's count byte in the file can hold |
-| `SIZE_MAX` | `<stdint.h>` | The largest `size_t`, used to check an allocation's size in bytes fits before growing an index |
+| `SIZE_MAX` | `<stdint.h>` | The largest `size_t`: no buffer, or no limit on rows read |

@@ -8,10 +8,13 @@ CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -g -Isrc
 LIB_SRCS = src/tinysql.c src/tokeniser.c src/result.c src/error.c \
            src/text.c src/value.c src/like.c \
            $(STORAGE_SRCS) $(PARSER_SRCS) $(EXECUTOR_SRCS)
-# Tables in memory, their indexes, the file they're saved to and its lock.
-STORAGE_SRCS = src/storage/table.c src/storage/index.c src/storage/btree.c \
-               src/storage/persist.c src/storage/transaction.c \
-               src/storage/lock.c
+# Pages: their files, the buffer pool, tables' rows and free space, B-tree
+# indexes, the catalogue, transactions, the lock, and converting old files.
+STORAGE_SRCS = src/storage/relfile.c src/storage/bufpool.c \
+               src/storage/tuple.c src/storage/heap.c src/storage/fsm.c \
+               src/storage/btree.c src/storage/catalog.c src/storage/table.c \
+               src/storage/transaction.c src/storage/lock.c \
+               src/storage/convert.c
 # The parser, one file per statement plus what they share.
 PARSER_SRCS = src/parser/parser.c src/parser/common.c \
               src/parser/expr.c src/parser/deparse.c \
@@ -34,7 +37,7 @@ APP_SRCS = src/repl/main.c src/repl/input.c src/repl/print.c \
 # The server: its loop, the messages it swaps with clients, and replication,
 # from the primary's side and the replica's.
 SERVER_SRCS = src/server/main.c src/server/server.c src/server/protocol.c \
-              src/server/primary.c src/server/replica.c
+              src/server/primary.c src/server/replica.c src/server/files.c
 
 # Objects and .d files go in build/, mirroring src/.
 LIB_OBJS = $(LIB_SRCS:src/%.c=build/%.o)

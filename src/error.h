@@ -13,10 +13,10 @@
 typedef enum {
     ERROR_INTERNAL,                   // A bug in TinySQL.
     ERROR_OUT_OF_MEMORY,
-    ERROR_IO,                         // Reading or writing the file.
+    ERROR_IO,                         // Reading or writing a file.
     ERROR_CHANGE_NOT_SAVED,           // Made in memory, but saving failed.
-    ERROR_DATA_CORRUPTED,             // The file isn't a valid database.
-    ERROR_DATABASE_IN_USE,            // Another process has the file.
+    ERROR_DATA_CORRUPTED,             // The files aren't a valid database.
+    ERROR_DATABASE_IN_USE,            // Another process has the database.
     ERROR_SYNTAX,
     ERROR_PROGRAM_LIMIT,              // Too many tokens, columns and so on.
     ERROR_UNDEFINED_TABLE,
@@ -36,6 +36,9 @@ typedef enum {
     ERROR_INVALID_ESCAPE,
     ERROR_IDS_EXHAUSTED,
     ERROR_INVALID_TRANSACTION_STATE,
+    ERROR_IN_FAILED_TRANSACTION,      // A statement after one that failed.
+    ERROR_INSUFFICIENT_PRIVILEGE,     // Changing a catalogue table.
+    ERROR_DEPENDENT_OBJECTS_STILL_EXIST,  // Dropping a key's index.
     ERROR_READ_ONLY,                  // A change sent to a replica.
     ERROR_IDLE_IN_TRANSACTION_TIMEOUT,
     ERROR_PROTOCOL_VIOLATION,         // Including a wrong number of values.

@@ -31,15 +31,27 @@ static int next_word(const char **s, char *word, size_t size) {
     return 1;
 }
 
-// .tables, in the order they were created.
+// Leaving out the catalogue's, as psql's \d commands do.
+static int has_user_tables(const Database *db) {
+    for (size_t i = 0; i < db->count; i++) {
+        if (!db->tables[i].catalogue) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// .tables, in the order they were created, without the catalogue's.
 static void print_tables(const Database *db) {
-    if (db->count == 0) {
+    if (!has_user_tables(db)) {
         puts("(no tables)");
         return;
     }
 
     for (size_t i = 0; i < db->count; i++) {
-        puts(db->tables[i].name);
+        if (!db->tables[i].catalogue) {
+            puts(db->tables[i].name);
+        }
     }
 }
 
@@ -103,9 +115,14 @@ static void print_create(const Table *table) {
     puts(");");
 }
 
+// CREATE INDEX's; a key's shows as the key.
 static void print_indexes(const Table *table) {
     for (size_t i = 0; i < table->index_count; i++) {
         const TreeIndex *index = &table->indexes[i];
+
+        if (index->unique) {
+            continue;
+        }
 
         printf("CREATE INDEX %s ON %s (", index->name, table->name);
         for (size_t c = 0; c < index->columns.count; c++) {
@@ -116,7 +133,8 @@ static void print_indexes(const Table *table) {
     }
 }
 
-// .schema [table], with each table's indexes.
+// .schema [table], with each table's indexes. A catalogue table is shown only
+// when named, as psql shows one only for a pattern.
 static void print_schema(const Database *db, const char *name) {
     if (name) {
         const Table *table = database_lookup_table(db, name);
@@ -130,14 +148,16 @@ static void print_schema(const Database *db, const char *name) {
         return;
     }
 
-    if (db->count == 0) {
+    if (!has_user_tables(db)) {
         puts("(no tables)");
         return;
     }
 
     for (size_t i = 0; i < db->count; i++) {
-        print_create(&db->tables[i]);
-        print_indexes(&db->tables[i]);
+        if (!db->tables[i].catalogue) {
+            print_create(&db->tables[i]);
+            print_indexes(&db->tables[i]);
+        }
     }
 }
 

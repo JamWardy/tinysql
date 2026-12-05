@@ -104,11 +104,67 @@ static int fill_stats(ColumnStats *stats, const Value **sorted,
     return ok;
 }
 
+// Copies of every row's value in column, the NULLs as well. The caller frees
+// them with values_free, then the array.
+static int read_column(const Table *table, size_t column, Value **out,
+                       size_t *count, Error *error) {
+    TableScan scan;
+    size_t capacity = 0;
+    int found = 1;
+
+    *out = NULL;
+    *count = 0;
+    if (!table_scan_begin(table, &scan, error)) {
+        return 0;
+    }
+
+    while (found) {
+        ItemPointer address;
+        Row row;
+
+        if (!table_scan_next(&scan, &found, &address, error)) {
+            break;
+        }
+        if (!found) {
+            return 1;
+        }
+        if (*count == capacity) {
+            capacity = capacity == 0 ? 64 : capacity * 2;
+            Value *grown = realloc(*out, capacity * sizeof(*grown));
+
+            if (!grown) {
+                fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+                break;
+            }
+            *out = grown;
+        }
+        if (!table_fetch_row(table, address, &row, error)) {
+            break;
+        }
+
+        // The row's value is taken over, so the row frees the rest.
+        (*out)[(*count)++] = row.values[column];
+        row.values[column].type = TYPE_NULL;
+        row_free(&row);
+    }
+
+    values_free(*out, *count);
+    free(*out);
+    *out = NULL;
+    return 0;
+}
+
 // Fills stats for column of table from every row. On failure, stats holds
 // only what it can free.
 static int analyze_column(const Table *table, size_t column,
-                          ColumnStats *stats) {
-    size_t rows = table->row_count;
+                          ColumnStats *stats, Error *error) {
+    Value *values;
+    size_t rows;
+
+    if (!read_column(table, column, &values, &rows, error)) {
+        return 0;
+    }
+
     const Value **sorted = malloc((rows > 0 ? rows : 1) * sizeof(*sorted));
     Run *runs = malloc((rows > 0 ? rows : 1) * sizeof(*runs));
     size_t count = 0;
@@ -116,10 +172,8 @@ static int analyze_column(const Table *table, size_t column,
     int ok = sorted && runs;
 
     for (size_t r = 0; r < rows && ok; r++) {
-        const Value *value = &table->rows[r].values[column];
-
-        if (value->type != TYPE_NULL) {
-            sorted[count++] = value;
+        if (values[r].type != TYPE_NULL) {
+            sorted[count++] = &values[r];
         }
     }
 
@@ -139,19 +193,27 @@ static int analyze_column(const Table *table, size_t column,
         pick_common(runs, run_count, count);
         ok = fill_stats(stats, sorted, runs, run_count, rows);
     }
+    if (!ok) {
+        fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+    }
 
     free(sorted);
     free(runs);
+    values_free(values, rows);
+    free(values);
     return ok;
 }
 
-// Statistics for every column of table, in a new array, or NULL if memory ran
-// out.
-static ColumnStats *analyze_table(const Table *table) {
+// Statistics for every column of table, in a new array, or NULL on failure.
+static ColumnStats *analyze_table(const Table *table, Error *error) {
     ColumnStats *stats = calloc(table->column_count, sizeof(*stats));
 
-    for (size_t c = 0; stats && c < table->column_count; c++) {
-        if (!analyze_column(table, c, &stats[c])) {
+    if (!stats) {
+        fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+        return NULL;
+    }
+    for (size_t c = 0; c < table->column_count; c++) {
+        if (!analyze_column(table, c, &stats[c], error)) {
             stats_free(stats, table->column_count);
             return NULL;
         }
@@ -159,40 +221,49 @@ static ColumnStats *analyze_table(const Table *table) {
     return stats;
 }
 
+// One table, or every table but the catalogue's, as ANALYZE alone has no
+// permission to change pg_statistic's own.
 int execute_analyze(Database *db, const Statement *stmt, Error *error) {
-    size_t first = 0;
-    size_t last = db->count;
+    Table **tables = malloc((db->count > 0 ? db->count : 1) * sizeof(*tables));
+    ColumnStats **built = malloc((db->count > 0 ? db->count : 1) *
+                                 sizeof(*built));
+    size_t count = 0;
+    int ok = tables && built;
 
-    if (stmt->table_name[0] != '\0') {
-        Table *table = resolve_table(db, stmt->table_name, error);
-
-        if (!table) {
-            return 0;
-        }
-        first = (size_t)(table - db->tables);
-        last = first + 1;
-    }
-
-    // Every table's statistics are built before any replace the old, so
-    // running out of memory changes nothing.
-    ColumnStats **built = malloc((last - first + 1) * sizeof(*built));
-
-    if (!built) {
+    if (!ok) {
+        free(tables);
+        free(built);
         return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
     }
-    for (size_t t = first; t < last; t++) {
-        built[t - first] = analyze_table(&db->tables[t]);
-        if (!built[t - first]) {
-            while (t-- > first) {
-                stats_free(built[t - first], db->tables[t].column_count);
+
+    if (stmt->table_name[0] != '\0') {
+        tables[0] = resolve_table_to_change(db, stmt->table_name, error);
+        ok = tables[0] != NULL;
+        count = ok;
+    } else {
+        for (size_t t = 0; t < db->count; t++) {
+            if (!db->tables[t].catalogue) {
+                tables[count++] = &db->tables[t];
             }
-            free(built);
-            return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
         }
     }
-    for (size_t t = first; t < last; t++) {
-        table_set_stats(&db->tables[t], built[t - first]);
+
+    // Every table's statistics are built before any replace the old.
+    size_t done = 0;
+    while (ok && done < count) {
+        built[done] = analyze_table(tables[done], error);
+        ok = built[done] != NULL;
+        done += ok;
     }
+
+    if (ok) {
+        ok = database_set_stats(db, tables, built, count, error);
+    } else {
+        for (size_t t = 0; t < done; t++) {
+            stats_free(built[t], tables[t]->column_count);
+        }
+    }
+    free(tables);
     free(built);
-    return 1;
+    return ok;
 }

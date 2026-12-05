@@ -1,6 +1,5 @@
-#include "persist.h"
+#include "convert.h"
 
-#include <assert.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -10,7 +9,11 @@
 #include <string.h>
 
 #include "error.h"
+#include "storage/catalog.h"
+#include "tokeniser.h"  // For MAX_TOKEN_LENGTH.
 
+// TinySQL's older single-file format, which is only read, to convert.
+//
 // File layout. Integers are unsigned and little-endian, written a byte at a
 // time so the file is the same on every machine.
 //
@@ -58,7 +61,7 @@
 // Index names are unique, and no table has one. Indexes, hash and B-tree,
 // aren't stored: they're rebuilt as the rows are read.
 //
-// Older versions are still read, and are saved as version 8:
+// Older versions are read too:
 //   version 7 has no statistics.
 //   version 6 also has no indexes.
 //   version 5 also has no AUTOINCREMENT, and no last_id.
@@ -91,212 +94,28 @@ typedef struct {
     unsigned char bytes[BITMAP_SIZE(MAX_COLUMNS)];
 } NullBitmap;
 
-static void set_null_bit(NullBitmap *bitmap, size_t i) {
-    bitmap->bytes[i / 8] |= (unsigned char)(1 << (i % 8));
-}
+// How many rows go into the buffer pool before they're written out, so a
+// file bigger than the pool still converts.
+#define ROWS_PER_COMMIT 1000
 
 static int null_bit_is_set(const NullBitmap *bitmap, size_t i) {
     return (bitmap->bytes[i / 8] >> (i % 8)) & 1;
 }
 
-// ---- Saving ----
-
-// Write errors set the stream's error flag, which save checks once at
-// the end, so these don't report failures themselves.
-static void write_uint(FILE *file, uint64_t n, int bytes) {
-    for (int i = 0; i < bytes; i++) {
-        fputc((int)((n >> (8 * i)) & 0xFF), file);
-    }
-}
-
-static void write_string(FILE *file, const char *s) {
-    size_t length = strlen(s);
-
-    assert(length <= UINT32_MAX);
-    write_uint(file, length, 4);
-    fwrite(s, 1, length, file);
-}
-
-static void write_row(FILE *file, const Row *row) {
-    NullBitmap bitmap = { { 0 } };
-
-    for (size_t i = 0; i < row->count; i++) {
-        if (row->values[i].type == TYPE_NULL) {
-            set_null_bit(&bitmap, i);
-        }
-    }
-    fwrite(bitmap.bytes, 1, BITMAP_SIZE(row->count), file);
-
-    for (size_t i = 0; i < row->count; i++) {
-        const Value *value = &row->values[i];
-
-        if (value->type == TYPE_INT) {
-            write_uint(file, (uint64_t)value->as.integer, 8);
-        } else if (value->type == TYPE_TEXT) {
-            write_string(file, value->as.text);
-        }
-    }
-}
-
-static void write_double(FILE *file, double d) {
-    uint64_t bits;
-
-    memcpy(&bits, &d, sizeof(bits));
-    write_uint(file, bits, 8);
-}
-
-static void write_value(FILE *file, const Value *value) {
-    if (value->type == TYPE_INT) {
-        write_uint(file, (uint64_t)value->as.integer, 8);
-    } else {
-        write_string(file, value->as.text);
-    }
-}
-
-static void write_stats(FILE *file, const Table *table) {
-    write_uint(file, table->stats ? 1 : 0, 1);
-
-    for (size_t c = 0; table->stats && c < table->column_count; c++) {
-        const ColumnStats *stats = &table->stats[c];
-
-        write_double(file, stats->null_fraction);
-        write_double(file, stats->distinct);
-        write_uint(file, stats->common_count, 1);
-        for (size_t i = 0; i < stats->common_count; i++) {
-            write_value(file, &stats->common[i]);
-            write_double(file, stats->common_fraction[i]);
-        }
-        write_uint(file, stats->histogram_count, 1);
-        for (size_t i = 0; i < stats->histogram_count; i++) {
-            write_value(file, &stats->histogram[i]);
-        }
-    }
-}
-
-static void write_table(FILE *file, const Table *table) {
-    write_string(file, table->name);
-    write_uint(file, table->column_count, 4);
-
-    for (size_t i = 0; i < table->column_count; i++) {
-        const Column *column = &table->columns[i];
-
-        write_uint(file, column->type == TYPE_INT
-                             ? FILE_TYPE_INT : FILE_TYPE_TEXT, 1);
-        write_uint(file, column->not_null ? FILE_FLAG_NOT_NULL : 0, 1);
-        write_string(file, column->name);
-    }
-
-    assert(table->constraint_count <= UINT8_MAX);
-    write_uint(file, table->constraint_count, 1);
-
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        const Constraint *constraint = &table->constraints[i];
-
-        switch (constraint->kind) {
-            case CONSTRAINT_PRIMARY_KEY:
-                write_uint(file, FILE_CONSTRAINT_PRIMARY_KEY, 1);
-                break;
-            case CONSTRAINT_UNIQUE:
-                write_uint(file, FILE_CONSTRAINT_UNIQUE, 1);
-                break;
-        }
-
-        // At most MAX_COLUMNS, so a byte is plenty for each.
-        write_uint(file, constraint->columns.count, 1);
-        for (size_t c = 0; c < constraint->columns.count; c++) {
-            write_uint(file, constraint->columns.positions[c], 1);
-        }
-    }
-
-    write_uint(file, table->autoincrement ? 1 : 0, 1);
-    write_uint(file, (uint64_t)table->last_id, 8);
-
-    write_uint(file, table->index_count, 1);
-    for (size_t i = 0; i < table->index_count; i++) {
-        const TreeIndex *index = &table->indexes[i];
-
-        write_string(file, index->name);
-        write_uint(file, index->columns.count, 1);
-        for (size_t c = 0; c < index->columns.count; c++) {
-            write_uint(file, index->columns.positions[c], 1);
-        }
-    }
-
-    write_stats(file, table);
-    write_uint(file, table->row_count, 8);
-
-    for (size_t r = 0; r < table->row_count; r++) {
-        write_row(file, &table->rows[r]);
-    }
-}
-
-// path with ".tmp" on the end, or NULL if memory ran out.
-static char *make_temp_path(const char *path) {
-    size_t length = strlen(path);
-    char *temp_path = malloc(length + sizeof(".tmp"));
-
-    if (temp_path) {
-        memcpy(temp_path, path, length);
-        memcpy(temp_path + length, ".tmp", sizeof(".tmp"));
-    }
-    return temp_path;
-}
-
-// After a failed save: deletes the half-written temp file and frees its
-// path. Call it after writing the error, since the error may use errno
-// or temp_path.
-static void discard_temp(char *temp_path) {
-    remove(temp_path);
-    free(temp_path);
-}
-
-int database_save(const Database *db, const char *path, Error *error) {
-    // Write a complete copy beside the real file, then rename it over
-    // the real one, which swaps the file in a single step.
-    char *temp_path = make_temp_path(path);
-
-    if (!temp_path) {
-        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
-    }
-
-    FILE *file = fopen(temp_path, "wb");
-    if (!file) {
-        fail(error, ERROR_IO, "cannot create '%s': %s",
-             temp_path, strerror(errno));
-        free(temp_path);  // Nothing was created, so nothing to remove.
-        return 0;
-    }
-
-    fwrite(MAGIC, 1, MAGIC_LENGTH, file);
-    write_uint(file, FORMAT_VERSION, 4);
-    write_uint(file, db->count, 4);
-
-    for (size_t i = 0; i < db->count; i++) {
-        write_table(file, &db->tables[i]);
-    }
-
-    // fclose writes out anything still buffered, so it can fail too.
-    int failed = ferror(file);
-    failed |= fclose(file) != 0;
-
-    if (failed) {
-        fail(error, ERROR_IO, "error writing '%s'", temp_path);
-        discard_temp(temp_path);
-        return 0;
-    }
-
-    if (rename(temp_path, path) != 0) {
-        fail(error, ERROR_IO, "cannot replace '%s': %s",
-             path, strerror(errno));
-        discard_temp(temp_path);
-        return 0;
-    }
-
-    free(temp_path);
-    return 1;
-}
-
-// ---- Loading ----
+// A table as the file describes it, before it's made in the new database.
+typedef struct {
+    char name[MAX_TOKEN_LENGTH];
+    ColumnDef columns[MAX_COLUMNS];
+    size_t column_count;
+    KeySpec keys[MAX_KEYS];
+    size_t key_count;
+    int autoincrement;
+    long long last_id;
+    char index_names[MAX_INDEXES][MAX_TOKEN_LENGTH];
+    ColumnList index_columns[MAX_INDEXES];
+    size_t index_count;
+    ColumnStats *stats;  // NULL without.
+} OldTable;
 
 // The file is untrusted: anything in it may be wrong, so every count,
 // length and type is checked before it's used.
@@ -431,92 +250,6 @@ static int read_text(Reader *r, char **out) {
     return 1;
 }
 
-// Version 1 rows have none: nothing is NULL.
-static int read_bitmap(Reader *r, const Table *table, NullBitmap *out) {
-    size_t size = BITMAP_SIZE(table->column_count);
-
-    memset(out, 0, sizeof(*out));
-    if (r->version == 1) {
-        return 1;
-    }
-
-    if (!read_bytes(r, out->bytes, size)) {
-        return 0;
-    }
-
-    for (size_t i = table->column_count; i < size * 8; i++) {
-        if (null_bit_is_set(out, i)) {
-            return read_fail(r, "table '%s' has a row with a bad null bitmap",
-                             table->name);
-        }
-    }
-
-    for (size_t i = 0; i < table->column_count; i++) {
-        if (null_bit_is_set(out, i) && table->columns[i].not_null) {
-            return read_fail(r, "table '%s' has a NULL in NOT NULL column '%s'",
-                             table->name, table->columns[i].name);
-        }
-    }
-    return 1;
-}
-
-static int read_row(Reader *r, Table *table) {
-    NullBitmap bitmap;
-    Value values[MAX_COLUMNS];
-
-    if (!read_bitmap(r, table, &bitmap)) {
-        return 0;
-    }
-
-    for (size_t i = 0; i < table->column_count; i++) {
-        if (null_bit_is_set(&bitmap, i)) {
-            values[i].type = TYPE_NULL;
-            continue;
-        }
-
-        values[i].type = table->columns[i].type;
-
-        int ok;
-        if (values[i].type == TYPE_INT) {
-            uint64_t n;
-            ok = read_uint(r, 8, &n);
-            values[i].as.integer = to_signed(n);
-        } else {
-            ok = read_text(r, &values[i].as.text);
-        }
-
-        if (!ok) {
-            values_free(values, i);
-            return 0;
-        }
-    }
-
-    size_t id_column;
-
-    if (table_autoincrement_column(table, &id_column) &&
-        values[id_column].as.integer > table->last_id) {
-        values_free(values, table->column_count);
-        return read_fail(r, "table '%s' has an ID above its last ID",
-                         table->name);
-    }
-
-    for (size_t i = 0; i < table->constraint_count; i++) {
-        size_t other;
-
-        if (table_find_key(table, &table->constraints[i], values, &other)) {
-            values_free(values, table->column_count);
-            return read_fail(r, "table '%s' has two rows with the same key",
-                             table->name);
-        }
-    }
-
-    // The table keeps its own copies, so ours are freed either way.
-    int ok = table_append_row(table, values);
-    values_free(values, table->column_count);
-
-    return ok ? 1 : read_out_of_memory(r);
-}
-
 // Files before version 3 have no flags byte: no column is NOT NULL.
 static int read_column(Reader *r, const char *table_name, ColumnDef *out) {
     uint64_t type;
@@ -549,7 +282,7 @@ static int read_column(Reader *r, const char *table_name, ColumnDef *out) {
 
 // Checks each is one of table's columns, named once. what is "key" or "index",
 // for messages.
-static int read_key_columns(Reader *r, const Table *table, const char *what,
+static int read_key_columns(Reader *r, const OldTable *table, const char *what,
                             ColumnList *out) {
     uint64_t count;
 
@@ -587,145 +320,6 @@ static int read_key_columns(Reader *r, const Table *table, const char *what,
     return 1;
 }
 
-// They come before the rows, so each row is checked against them as it's read.
-// Files before version 4 have none.
-static int read_constraints(Reader *r, Table *table) {
-    uint64_t count;
-
-    if (r->version < 4) {
-        return 1;
-    }
-    if (!read_uint(r, 1, &count)) {
-        return 0;
-    }
-
-    for (uint64_t i = 0; i < count; i++) {
-        uint64_t code;
-        ConstraintKind kind;
-        ColumnList columns;
-
-        if (!read_uint(r, 1, &code)) {
-            return 0;
-        }
-        if (code == FILE_CONSTRAINT_PRIMARY_KEY) {
-            kind = CONSTRAINT_PRIMARY_KEY;
-        } else if (code == FILE_CONSTRAINT_UNIQUE && r->version >= 5) {
-            kind = CONSTRAINT_UNIQUE;
-        } else {
-            return read_fail(r, "table '%s' has an unknown constraint kind "
-                             "%llu", table->name, (unsigned long long)code);
-        }
-
-        if (kind == CONSTRAINT_PRIMARY_KEY) {
-            for (size_t c = 0; c < table->constraint_count; c++) {
-                if (table->constraints[c].kind == CONSTRAINT_PRIMARY_KEY) {
-                    return read_fail(r, "table '%s' has more than one "
-                                     "primary key", table->name);
-                }
-            }
-        }
-
-        if (!read_key_columns(r, table, "key", &columns)) {
-            return 0;
-        }
-        if (!table_add_constraint(table, kind, &columns)) {
-            return read_out_of_memory(r);
-        }
-    }
-
-    return 1;
-}
-
-// Files before version 6 have neither. A table that chooses IDs must have a
-// PRIMARY KEY of one INT column.
-static int read_autoincrement(Reader *r, Table *table) {
-    uint64_t autoincrement = 0;
-    uint64_t last_id = 0;
-
-    if (r->version >= 6 &&
-        (!read_uint(r, 1, &autoincrement) || !read_uint(r, 8, &last_id))) {
-        return 0;
-    }
-    if (autoincrement > 1 || last_id > LLONG_MAX ||
-        (!autoincrement && last_id != 0)) {
-        return read_fail(r, "table '%s' has a bad AUTOINCREMENT or last ID",
-                         table->name);
-    }
-
-    table->autoincrement = (int)autoincrement;
-    table->last_id = (long long)last_id;
-
-    if (!table->autoincrement) {
-        return 1;
-    }
-
-    const Constraint *key = NULL;
-
-    for (size_t k = 0; k < table->constraint_count; k++) {
-        if (table->constraints[k].kind == CONSTRAINT_PRIMARY_KEY) {
-            key = &table->constraints[k];
-        }
-    }
-    if (!key || key->columns.count != 1 ||
-        table->columns[key->columns.positions[0]].type != TYPE_INT) {
-        return read_fail(r, "table '%s' has AUTOINCREMENT, but its "
-                         "PRIMARY KEY isn't one INT column", table->name);
-    }
-    return 1;
-}
-
-// Files before version 7 have none. Each is added while the table is empty, so
-// it fills as the rows are read.
-static int read_indexes(Reader *r, Table *table) {
-    uint64_t count;
-
-    if (r->version < 7) {
-        return 1;
-    }
-    if (!read_uint(r, 1, &count)) {
-        return 0;
-    }
-    if (count > MAX_INDEXES) {
-        return read_fail(r, "table '%s' has %llu indexes (max %d)",
-                         table->name, (unsigned long long)count, MAX_INDEXES);
-    }
-
-    for (uint64_t i = 0; i < count; i++) {
-        char name[MAX_TOKEN_LENGTH];
-        ColumnList columns;
-
-        if (!read_name(r, name, sizeof(name)) ||
-            !read_key_columns(r, table, "index", &columns)) {
-            return 0;
-        }
-        if (!table_add_index(table, name, &columns)) {
-            return read_out_of_memory(r);
-        }
-    }
-    return 1;
-}
-
-// Tables and indexes share names. Run once every table is read, as a later
-// table may have the name.
-static int check_index_names(Reader *r, const Database *db) {
-    for (size_t t = 0; t < db->count; t++) {
-        const Table *table = &db->tables[t];
-
-        for (size_t i = 0; i < table->index_count; i++) {
-            const char *name = table->indexes[i].name;
-            size_t other_table;
-            size_t other_index;
-
-            database_find_index(db, name, &other_table, &other_index);
-            if (database_lookup_table(db, name) ||
-                other_table != t || other_index != i) {
-                return read_fail(r, "the name '%s' is used twice", name);
-            }
-        }
-    }
-    return 1;
-}
-
 static int read_double(Reader *r, double *out) {
     uint64_t bits;
 
@@ -737,7 +331,7 @@ static int read_double(Reader *r, double *out) {
 }
 
 // A fraction of the rows, from 0 to 1. NaN fails the check too.
-static int read_fraction(Reader *r, const Table *table, double *out) {
+static int read_fraction(Reader *r, const OldTable *table, double *out) {
     if (!read_double(r, out)) {
         return 0;
     }
@@ -763,8 +357,8 @@ static int read_value(Reader *r, DataType type, Value *out) {
 
 // Fills stats for column from the file. On failure, stats holds only what it
 // can free.
-static int read_column_stats(Reader *r, const Table *table,
-                             const Column *column, ColumnStats *stats) {
+static int read_column_stats(Reader *r, const OldTable *table,
+                             const ColumnDef *column, ColumnStats *stats) {
     uint64_t count;
 
     if (!read_fraction(r, table, &stats->null_fraction) ||
@@ -806,8 +400,151 @@ static int read_column_stats(Reader *r, const Table *table,
     return 1;
 }
 
+// Version 1 rows have none: nothing is NULL.
+static int read_bitmap(Reader *r, const OldTable *table, NullBitmap *out) {
+    size_t size = BITMAP_SIZE(table->column_count);
+
+    memset(out, 0, sizeof(*out));
+    if (r->version == 1) {
+        return 1;
+    }
+
+    if (!read_bytes(r, out->bytes, size)) {
+        return 0;
+    }
+
+    for (size_t i = table->column_count; i < size * 8; i++) {
+        if (null_bit_is_set(out, i)) {
+            return read_fail(r, "table '%s' has a row with a bad null bitmap",
+                             table->name);
+        }
+    }
+
+    for (size_t i = 0; i < table->column_count; i++) {
+        if (null_bit_is_set(out, i) && table->columns[i].not_null) {
+            return read_fail(r, "table '%s' has a NULL in NOT NULL column '%s'",
+                             table->name, table->columns[i].name);
+        }
+    }
+    return 1;
+}
+
+// They come before the rows. Files before version 4 have none.
+static int read_constraints(Reader *r, OldTable *table) {
+    uint64_t count;
+
+    if (r->version < 4) {
+        return 1;
+    }
+    if (!read_uint(r, 1, &count)) {
+        return 0;
+    }
+    if (count > MAX_KEYS) {
+        return read_fail(r, "table '%s' has %llu keys (max %d)", table->name,
+                         (unsigned long long)count, MAX_KEYS);
+    }
+
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t code;
+        KeySpec *key = &table->keys[table->key_count];
+
+        if (!read_uint(r, 1, &code)) {
+            return 0;
+        }
+        if (code == FILE_CONSTRAINT_PRIMARY_KEY) {
+            key->kind = CONSTRAINT_PRIMARY_KEY;
+        } else if (code == FILE_CONSTRAINT_UNIQUE && r->version >= 5) {
+            key->kind = CONSTRAINT_UNIQUE;
+        } else {
+            return read_fail(r, "table '%s' has an unknown constraint kind "
+                             "%llu", table->name, (unsigned long long)code);
+        }
+
+        for (size_t k = 0; k < table->key_count; k++) {
+            if (key->kind == CONSTRAINT_PRIMARY_KEY &&
+                table->keys[k].kind == CONSTRAINT_PRIMARY_KEY) {
+                return read_fail(r, "table '%s' has more than one "
+                                 "primary key", table->name);
+            }
+        }
+
+        if (!read_key_columns(r, table, "key", &key->columns)) {
+            return 0;
+        }
+
+        // A primary key's columns are NOT NULL, for the rows' checks.
+        for (size_t c = 0; key->kind == CONSTRAINT_PRIMARY_KEY &&
+                           c < key->columns.count; c++) {
+            table->columns[key->columns.positions[c]].not_null = 1;
+        }
+        table->key_count++;
+    }
+
+    return 1;
+}
+
+// Files before version 6 have neither. A table that chooses IDs must have a
+// PRIMARY KEY of one INT column.
+static int read_autoincrement(Reader *r, OldTable *table) {
+    uint64_t autoincrement = 0;
+    uint64_t last_id = 0;
+
+    if (r->version >= 6 &&
+        (!read_uint(r, 1, &autoincrement) || !read_uint(r, 8, &last_id))) {
+        return 0;
+    }
+    if (autoincrement > 1 || last_id > LLONG_MAX ||
+        (!autoincrement && last_id != 0)) {
+        return read_fail(r, "table '%s' has a bad AUTOINCREMENT or last ID",
+                         table->name);
+    }
+
+    table->autoincrement = (int)autoincrement;
+    table->last_id = (long long)last_id;
+
+    if (!table->autoincrement) {
+        return 1;
+    }
+
+    for (size_t k = 0; k < table->key_count; k++) {
+        const KeySpec *key = &table->keys[k];
+
+        if (key->kind == CONSTRAINT_PRIMARY_KEY && key->columns.count == 1 &&
+            table->columns[key->columns.positions[0]].type == TYPE_INT) {
+            return 1;
+        }
+    }
+    return read_fail(r, "table '%s' has AUTOINCREMENT, but its "
+                     "PRIMARY KEY isn't one INT column", table->name);
+}
+
+// Files before version 7 have none.
+static int read_indexes(Reader *r, OldTable *table) {
+    uint64_t count;
+
+    if (r->version < 7) {
+        return 1;
+    }
+    if (!read_uint(r, 1, &count)) {
+        return 0;
+    }
+    if (count > MAX_INDEXES) {
+        return read_fail(r, "table '%s' has %llu indexes (max %d)",
+                         table->name, (unsigned long long)count, MAX_INDEXES);
+    }
+
+    for (uint64_t i = 0; i < count; i++) {
+        if (!read_name(r, table->index_names[i], MAX_TOKEN_LENGTH) ||
+            !read_key_columns(r, table, "index", &table->index_columns[i])) {
+            return 0;
+        }
+        table->index_count++;
+    }
+    return 1;
+}
+
 // Files before version 8 have no statistics.
-static int read_stats(Reader *r, Table *table) {
+static int read_stats(Reader *r, OldTable *table) {
     uint64_t has_stats = 0;
 
     if (r->version >= 8 && !read_uint(r, 1, &has_stats)) {
@@ -820,83 +557,212 @@ static int read_stats(Reader *r, Table *table) {
         return 1;
     }
 
-    ColumnStats *stats = calloc(table->column_count, sizeof(*stats));
-
-    if (!stats) {
+    table->stats = calloc(table->column_count, sizeof(ColumnStats));
+    if (!table->stats) {
         return read_out_of_memory(r);
     }
     for (size_t c = 0; c < table->column_count; c++) {
-        if (!read_column_stats(r, table, &table->columns[c], &stats[c])) {
-            stats_free(stats, table->column_count);
+        if (!read_column_stats(r, table, &table->columns[c],
+                               &table->stats[c])) {
             return 0;
         }
     }
-    table_set_stats(table, stats);
     return 1;
 }
 
-static int read_table(Reader *r, Database *db) {
-    char name[MAX_TOKEN_LENGTH];
-    ColumnDef columns[MAX_COLUMNS];
+static int read_definition(Reader *r, OldTable *table) {
     uint64_t column_count;
 
-    if (!read_name(r, name, sizeof(name)) ||
+    if (!read_name(r, table->name, sizeof(table->name)) ||
         !read_uint(r, 4, &column_count)) {
         return 0;
     }
 
-    if (database_lookup_table(db, name)) {
-        return read_fail(r, "table '%s' appears twice", name);
-    }
-
     // The executor sizes its arrays by MAX_COLUMNS, so more would overflow.
     if (column_count == 0 || column_count > MAX_COLUMNS) {
-        return read_fail(r,
-                         "table '%s' has %llu columns (must be 1 to %d)",
-                         name, (unsigned long long)column_count, MAX_COLUMNS);
+        return read_fail(r, "table '%s' has %llu columns (must be 1 to %d)",
+                         table->name, (unsigned long long)column_count,
+                         MAX_COLUMNS);
     }
+    table->column_count = (size_t)column_count;
 
-    for (size_t i = 0; i < column_count; i++) {
-        if (!read_column(r, name, &columns[i])) {
+    for (size_t i = 0; i < table->column_count; i++) {
+        if (!read_column(r, table->name, &table->columns[i])) {
             return 0;
         }
-
         for (size_t j = 0; j < i; j++) {
-            if (strcmp(columns[i].name, columns[j].name) == 0) {
+            if (strcmp(table->columns[i].name, table->columns[j].name) == 0) {
                 return read_fail(r, "table '%s' has duplicate column '%s'",
-                                 name, columns[i].name);
+                                 table->name, table->columns[i].name);
             }
         }
     }
 
-    Table *table = database_create_table(db, name, columns,
-                                         (size_t)column_count);
-    if (!table) {
-        return read_out_of_memory(r);
-    }
+    return read_constraints(r, table) && read_autoincrement(r, table) &&
+           read_indexes(r, table) && read_stats(r, table);
+}
 
-    // No other table is created while reading constraints and rows, so
-    // table stays valid.
-    if (!read_constraints(r, table) || !read_autoincrement(r, table) ||
-        !read_indexes(r, table) || !read_stats(r, table)) {
+// ---- Making it in the new database ----
+
+// Whether any relation in db has the name.
+static int name_in_use(const Database *db, const char *name) {
+    size_t t;
+    size_t i;
+
+    if (database_lookup_table(db, name) ||
+        database_find_index(db, name, &t, &i)) {
+        return 1;
+    }
+    for (t = 0; t < db->count; t++) {
+        if (db->tables[t].sequence_name &&
+            strcmp(db->tables[t].sequence_name, name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The table, with its keys, indexes and statistics, and no rows yet.
+static int make_table(Reader *r, Database *db, OldTable *old) {
+    if (name_in_use(db, old->name)) {
+        return read_fail(r, "the name '%s' is used twice", old->name);
+    }
+    if (!database_create_table(db, old->name, old->columns, old->column_count,
+                               old->keys, old->key_count, old->autoincrement,
+                               r->error)) {
         return 0;
     }
 
-    uint64_t row_count;
-    if (!read_uint(r, 8, &row_count)) {
-        return 0;
-    }
-
-    for (uint64_t i = 0; i < row_count; i++) {
-        if (!read_row(r, table)) {
+    for (size_t i = 0; i < old->index_count; i++) {
+        if (name_in_use(db, old->index_names[i])) {
+            return read_fail(r, "the name '%s' is used twice",
+                             old->index_names[i]);
+        }
+        if (!database_create_index(db, database_lookup_table(db, old->name),
+                                   old->index_names[i],
+                                   &old->index_columns[i], r->error)) {
             return 0;
         }
     }
 
-    return 1;
+    if (old->stats) {
+        Table *table = database_lookup_table(db, old->name);
+        ColumnStats *stats = old->stats;
+
+        old->stats = NULL;  // database_set_stats takes them over.
+        if (!database_set_stats(db, &table, &stats, 1, r->error)) {
+            return 0;
+        }
+    }
+    return database_commit(db, r->error);
 }
 
-static int read_database(Reader *r, Database *db) {
+static int read_row(Reader *r, const OldTable *old, Table *table) {
+    NullBitmap bitmap;
+    Value values[MAX_COLUMNS];
+
+    if (!read_bitmap(r, old, &bitmap)) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < old->column_count; i++) {
+        if (null_bit_is_set(&bitmap, i)) {
+            values[i].type = TYPE_NULL;
+            continue;
+        }
+
+        values[i].type = old->columns[i].type;
+
+        int ok;
+        if (values[i].type == TYPE_INT) {
+            uint64_t n;
+            ok = read_uint(r, 8, &n);
+            values[i].as.integer = to_signed(n);
+        } else {
+            ok = read_text(r, &values[i].as.text);
+        }
+
+        if (!ok) {
+            values_free(values, i);
+            return 0;
+        }
+    }
+
+    size_t id_column;
+    int ok = 1;
+
+    if (table_autoincrement_column(table, &id_column) &&
+        values[id_column].as.integer > old->last_id) {
+        ok = read_fail(r, "table '%s' has an ID above its last ID",
+                       old->name);
+    }
+
+    for (size_t i = 0; i < table->constraint_count && ok; i++) {
+        ItemPointer other;
+        int found;
+
+        ok = table_find_key(table, &table->constraints[i], values, &found,
+                            &other, r->error);
+        if (ok && found) {
+            ok = read_fail(r, "table '%s' has two rows with the same key",
+                           old->name);
+        }
+    }
+
+    ItemPointer address;
+    ok = ok && table_insert_row(table, values, &address, r->error);
+    values_free(values, old->column_count);
+    return ok;
+}
+
+static int read_rows(Reader *r, Database *db, const OldTable *old) {
+    uint64_t row_count;
+
+    if (!read_uint(r, 8, &row_count)) {
+        return 0;
+    }
+
+    // Only commits change the schema, which this doesn't, so table stays
+    // valid.
+    Table *table = database_lookup_table(db, old->name);
+
+    for (uint64_t i = 0; i < row_count; i++) {
+        if (!read_row(r, old, table)) {
+            return 0;
+        }
+        if ((i + 1) % ROWS_PER_COMMIT == 0 && !database_commit(db, r->error)) {
+            return 0;
+        }
+    }
+
+    // A deleted row's ID is never chosen again, so the highest ID it had
+    // carries over, not only the highest of the rows left.
+    if (table->autoincrement && old->last_id > table->last_id) {
+        table->last_id = old->last_id;
+        if (!sequence_write(&db->pool, table->sequence, table->last_id,
+                            r->error)) {
+            return 0;
+        }
+    }
+    return database_commit(db, r->error);
+}
+
+static int convert_table(Reader *r, Database *db) {
+    OldTable *old = calloc(1, sizeof(*old));
+    int ok;
+
+    if (!old) {
+        return read_out_of_memory(r);
+    }
+    ok = read_definition(r, old) && make_table(r, db, old) &&
+         read_rows(r, db, old);
+
+    stats_free(old->stats, old->column_count);
+    free(old);
+    return ok;
+}
+
+static int convert_file(Reader *r, Database *db) {
     char magic[MAGIC_LENGTH];
     uint64_t version;
     uint64_t table_count;
@@ -921,7 +787,7 @@ static int read_database(Reader *r, Database *db) {
     }
 
     for (uint64_t i = 0; i < table_count; i++) {
-        if (!read_table(r, db)) {
+        if (!convert_table(r, db)) {
             return 0;
         }
     }
@@ -929,44 +795,46 @@ static int read_database(Reader *r, Database *db) {
     if (r->remaining != 0) {
         return read_fail(r, "unexpected data at end of file");
     }
-
-    return check_index_names(r, db);
+    return 1;
 }
 
-int database_load(Database *db, const char *path, Error *error) {
-    assert(db->count == 0);
-
-    errno = 0;
+int database_convert(const char *path, const char *dir, size_t pool_pages,
+                     Error *error) {
     FILE *file = fopen(path, "rb");
+    Database db;
 
     if (!file) {
-        // No file yet: start empty; the first save creates it.
-        if (errno == ENOENT) {
-            return 1;
-        }
-        return fail(error, ERROR_IO, "%s", strerror(errno));
+        return fail(error, ERROR_IO, "cannot open '%s': %s", path,
+                    strerror(errno));
+    }
+    if (!database_open(&db, dir, pool_pages, error)) {
+        fclose(file);
+        return 0;
     }
 
     Reader r = { file, 0, 0, error };
     int ok = 1;
 
+    if (db.count > CATALOGUE_COUNT) {
+        ok = fail(error, ERROR_DUPLICATE_TABLE,
+                  "'%s' already holds a database", dir);
+    }
+
     // The file's size bounds every length in it, so a corrupt length
     // can't make us allocate more than the file could hold.
     long size = -1;
-    if (fseek(file, 0, SEEK_END) == 0) {
+    if (ok && fseek(file, 0, SEEK_END) == 0) {
         size = ftell(file);
     }
-    if (size < 0 || fseek(file, 0, SEEK_SET) != 0) {
-        ok = fail(error, ERROR_IO, "cannot read file size");
-    } else {
+    if (ok && (size < 0 || fseek(file, 0, SEEK_SET) != 0)) {
+        ok = fail(error, ERROR_IO, "cannot read the size of '%s'", path);
+    }
+    if (ok) {
         r.remaining = (uint64_t)size;
-        ok = read_database(&r, db);
+        ok = convert_file(&r, &db);
     }
 
     fclose(file);
-
-    if (!ok) {
-        database_free(db);
-    }
+    database_close(&db);
     return ok;
 }

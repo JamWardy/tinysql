@@ -12,12 +12,17 @@
 #include "result.h"
 #include "storage/table.h"
 
-// Pointers into the table, valid only until it next changes. Whoever fills one
-// frees rows.
+// Rows by their addresses, read from the table as they're needed, so a
+// statement never holds every row at once. Valid only until the table next
+// changes. Whoever fills one frees addresses.
 typedef struct {
-    const Row **rows;
+    const Table *table;
+    ItemPointer *addresses;
     size_t count;
 } RowList;
+
+// Reads the i-th row into out, which the caller frees with row_free.
+int row_list_fetch(const RowList *rows, size_t i, Row *out, Error *error);
 
 // A statement's expressions checked against its table: each node's type, and
 // each column node's position in a row. expr_resolve fills it one tree at a
@@ -41,12 +46,6 @@ typedef struct {
     int root;
 } Filter;
 
-// In ascending order, valid only until the table next changes. Whoever fills
-// one frees positions.
-typedef struct {
-    size_t *positions;
-    size_t count;
-} PositionList;
 
 // The order a SELECT wants its rows in, and how many: what decides whether a
 // plan giving rows in order can skip the sort and stop early.
@@ -119,6 +118,11 @@ int find_row_order(const ExprContext *ctx, const Statement *stmt,
 
 Table *resolve_table(const Database *db, const char *name, Error *error);
 
+// As resolve_table, for a statement that changes the table, which a catalogue
+// table refuses, as Postgres does for a user who isn't a superuser.
+Table *resolve_table_to_change(const Database *db, const char *name,
+                               Error *error);
+
 // NULL can go in any column. what names the value in the message, e.g. "WHERE
 // value".
 int check_type(const Column *column, DataType given, const char *what,
@@ -166,9 +170,12 @@ int expr_evaluate(const ExprContext *ctx, int node, const Row *row,
 int expr_like_pattern(const ExprContext *ctx, int node, const Row *row,
                       LikePattern *out, int *none, Error *error);
 
-// For expr_evaluate to read afterwards.
+// For expr_evaluate to read afterwards. They may own text: free them with
+// expr_free_aggregates.
 int expr_compute_aggregates(ExprContext *ctx, int node, const RowList *rows,
                             Error *error);
+
+void expr_free_aggregates(ExprContext *ctx, int node);
 
 int expr_has_aggregate(const ExprNode *nodes, int node);
 
@@ -189,8 +196,7 @@ typedef struct {
 
 typedef enum {
     PLAN_SCAN,   // Read every row.
-    PLAN_KEY,    // Find one row through a key's hash index.
-    PLAN_INDEX   // Read a range of a CREATE INDEX index.
+    PLAN_INDEX   // Read a range of an index, a key's or CREATE INDEX's.
 } PlanKind;
 
 // Whether a plan gives its rows in the ORDER BY's order, and how.
@@ -203,8 +209,6 @@ typedef enum {
 // One way of finding a statement's rows, with its estimates.
 typedef struct {
     PlanKind kind;
-    const Constraint *constraint;  // PLAN_KEY's key, whose every column
-                                   // the WHERE pins with =.
     const TreeIndex *index;        // PLAN_INDEX's index, how many of its
     size_t equal_count;            // leading columns are pinned, and its
     const IndexableConditions *range;  // next column's conditions, or NULL.
@@ -215,7 +219,7 @@ typedef struct {
     double cost;                   // A sort included, if it needs one.
 } Plan;
 
-// Reading every row, then a plan per key and per index at most.
+// Reading every row, then a plan per index at most, keys' included.
 #define MAX_PLANS (1 + MAX_KEYS + MAX_INDEXES)
 
 // Plans point into indexable, so a CandidatePlans mustn't be copied.
@@ -242,12 +246,9 @@ void choose_plan(const Table *table, const Filter *filter,
 int where_resolve(ExprContext *ctx, int has_where, int root, Filter *filter,
                   const Filter **out, Error *error);
 
-// In table order, by the plan choose_plan picks.
-int where_collect_positions(const Table *table, const Filter *filter,
-                            PositionList *out, Error *error);
-
-// out->rows is a new array, which the caller frees. With an order, sets
-// *in_order to whether the rows came in it, and stops at its LIMIT if so.
+// out->addresses is a new array, which the caller frees. With an order, sets
+// *in_order to whether the rows came in it, and stops at its LIMIT if so;
+// otherwise they're in the table's order. Found by the plan choose_plan picks.
 int where_collect_rows(const Table *table, const Filter *filter,
                        const RowOrder *order, RowList *out, int *in_order,
                        Error *error);

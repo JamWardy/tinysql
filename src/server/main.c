@@ -8,8 +8,8 @@
 #define DEFAULT_PORT 5480
 
 static int usage(const char *program) {
-    fprintf(stderr, "Usage: %s <database-file> [--port N] "
-                    "[--replica-of PORT]\n", program);
+    fprintf(stderr, "Usage: %s <database-directory> [--port N] "
+                    "[--replica-of PORT] [--shared-buffers SIZE]\n", program);
     return 1;
 }
 
@@ -29,11 +29,21 @@ static int parse_port(const char *text, int *port) {
 static int parse_options(int argc, char **argv, ServerOptions *options,
                          ReplicaOptions *replica) {
     options->port = DEFAULT_PORT;
+    options->pool_pages = DEFAULT_POOL_PAGES;
     options->replica = NULL;
 
     for (int i = 2; i < argc; i += 2) {
         int *port;
 
+        if (strcmp(argv[i], "--shared-buffers") == 0 && i + 1 < argc) {
+            Error error;
+
+            if (!pool_parse_size(argv[i + 1], &options->pool_pages, &error)) {
+                fprintf(stderr, "Error: %s\n", error.message);
+                return 0;
+            }
+            continue;
+        }
         if (strcmp(argv[i], "--port") == 0) {
             port = &options->port;
         } else if (strcmp(argv[i], "--replica-of") == 0) {
@@ -77,9 +87,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    database_init(&db);
-    if (!database_load(&db, path, &error)) {
-        fprintf(stderr, "Error: cannot load '%s': %s\n", path,
+    if (!database_open(&db, path, options.pool_pages, &error)) {
+        fprintf(stderr, "Error: cannot open '%s': %s\n", path,
                 error.message);
         database_unlock(&lock);
         return 1;
@@ -87,7 +96,7 @@ int main(int argc, char **argv) {
 
     int status = server_run(&db, path, &options);
 
-    database_free(&db);
+    database_close(&db);
     database_unlock(&lock);
     return status;
 }

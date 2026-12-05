@@ -249,6 +249,22 @@ void query_free(Query *query) {
     query->param_count = 0;
 }
 
+int protocol_read_snapshot_file(const unsigned char *body, size_t length,
+                                char **name, Error *error) {
+    BodyReader r = { body, length };
+
+    if (!read_text(&r, name, error)) {
+        return 0;
+    }
+    // A name with a '/' or "..", or none, could write outside the snapshot.
+    if ((*name)[0] == '\0' || (*name)[0] == '.' || strchr(*name, '/') ||
+        r.remaining != 0) {
+        free(*name);
+        return fail(error, ERROR_PROTOCOL_VIOLATION, "bad snapshot file name");
+    }
+    return 1;
+}
+
 int protocol_read_unit(const unsigned char *body, size_t length, Unit *out,
                        Error *error) {
     BodyReader r = { body, length };
@@ -428,12 +444,12 @@ int protocol_write_error(Buffer *out, const Error *error) {
     return 1;
 }
 
-int protocol_write_ready(Buffer *out, int in_transaction) {
+int protocol_write_ready(Buffer *out, char status) {
     size_t start;
-    unsigned char status = in_transaction ? 'T' : 'I';
+    unsigned char byte = (unsigned char)status;
 
     if (!begin_message(out, MESSAGE_READY, &start) ||
-        !buffer_append(out, &status, 1)) {
+        !buffer_append(out, &byte, 1)) {
         return 0;
     }
     end_message(out, start);
@@ -450,11 +466,33 @@ int protocol_write_replicate(Buffer *out) {
     return 1;
 }
 
-int protocol_write_snapshot(Buffer *out, const Buffer *file) {
+int protocol_write_snapshot_file(Buffer *out, const char *name) {
     size_t start;
 
-    if (!begin_message(out, MESSAGE_SNAPSHOT, &start) ||
-        !buffer_append(out, file->data, file->length)) {
+    if (!begin_message(out, MESSAGE_SNAPSHOT_FILE, &start) ||
+        !append_text(out, name, 4)) {
+        return 0;
+    }
+    end_message(out, start);
+    return 1;
+}
+
+int protocol_write_snapshot_data(Buffer *out, const unsigned char *bytes,
+                                 size_t length) {
+    size_t start;
+
+    if (!begin_message(out, MESSAGE_SNAPSHOT_DATA, &start) ||
+        !buffer_append(out, bytes, length)) {
+        return 0;
+    }
+    end_message(out, start);
+    return 1;
+}
+
+int protocol_write_snapshot_done(Buffer *out) {
+    size_t start;
+
+    if (!begin_message(out, MESSAGE_SNAPSHOT_DONE, &start)) {
         return 0;
     }
     end_message(out, start);

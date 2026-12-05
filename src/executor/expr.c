@@ -38,6 +38,11 @@ void expr_init(ExprContext *ctx, const Statement *stmt, const Table *table,
     ctx->nodes = stmt->nodes;
     ctx->table = table;
     ctx->params = params;
+
+    // So expr_free_aggregates can free any, computed or not.
+    for (size_t i = 0; i < MAX_NODES; i++) {
+        ctx->aggregates[i] = null_value();
+    }
 }
 
 static int is_comparison(Operator op) {
@@ -567,8 +572,8 @@ int expr_evaluate(const ExprContext *ctx, int node, const Row *row,
 // Sets *out to the aggregate at node over rows. COUNT(*) counts rows,
 // NULLs and all, and COUNT(x) the rows where x isn't NULL; both give 0
 // when there are none. SUM, MIN and MAX skip NULLs, and give NULL when
-// there's no other value: no rows, or only NULLs. Text in *out points
-// into a row or the statement.
+// there's no other value: no rows, or only NULLs. Each row is read and freed in
+// turn, so *out owns any text, which expr_free_aggregates frees.
 static int compute_aggregate(const ExprContext *ctx, int node,
                              const RowList *rows, Value *out, Error *error) {
     const ExprNode *n = &ctx->nodes[node];
@@ -581,47 +586,63 @@ static int compute_aggregate(const ExprContext *ctx, int node,
     }
 
     long long count = 0;
+    int ok = 1;
     *out = null_value();
 
-    for (size_t r = 0; r < rows->count; r++) {
+    for (size_t r = 0; r < rows->count && ok; r++) {
         Value value;
+        Row row;
 
-        if (!expr_evaluate(ctx, operand, rows->rows[r], &value, error)) {
-            return 0;
+        if (!row_list_fetch(rows, r, &row, error)) {
+            ok = 0;
+            break;
         }
-        if (value.type == TYPE_NULL) {
-            continue;
-        }
-        count++;
+        ok = expr_evaluate(ctx, operand, &row, &value, error);
 
-        // The first value found starts the result.
-        if (out->type == TYPE_NULL) {
-            *out = value;
-            continue;
-        }
+        if (ok && value.type != TYPE_NULL) {
+            count++;
 
-        switch (func) {
-            case AGG_SUM:
-                if (!arithmetic(OP_ADD, out->as.integer, value.as.integer,
-                                &out->as.integer, error)) {
-                    return 0;
+            // The first value found starts the result.
+            int replace = out->type == TYPE_NULL;
+
+            switch (func) {
+                case AGG_SUM:
+                    if (!replace) {
+                        ok = arithmetic(OP_ADD, out->as.integer,
+                                        value.as.integer, &out->as.integer,
+                                        error);
+                    }
+                    break;
+                case AGG_MIN:
+                    replace |= value_compare(&value, out) < 0;
+                    break;
+                case AGG_MAX:
+                    replace |= value_compare(&value, out) > 0;
+                    break;
+                case AGG_COUNT:
+                    break;  // Counted above.
+            }
+
+            // The value may point into the row, which is about to go.
+            if (ok && replace && func != AGG_COUNT) {
+                Value copy;
+
+                ok = value_copy(&copy, &value) ||
+                     fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
+                if (ok) {
+                    values_free(out, 1);
+                    *out = copy;
                 }
-                break;
-            case AGG_MIN:
-                if (value_compare(&value, out) < 0) {
-                    *out = value;
-                }
-                break;
-            case AGG_MAX:
-                if (value_compare(&value, out) > 0) {
-                    *out = value;
-                }
-                break;
-            case AGG_COUNT:
-                break;  // Counted above.
+            }
         }
+        row_free(&row);
     }
 
+    if (!ok) {
+        values_free(out, 1);
+        *out = null_value();
+        return 0;
+    }
     if (func == AGG_COUNT) {
         *out = int_value(count);
     }
@@ -657,4 +678,35 @@ int expr_compute_aggregates(ExprContext *ctx, int node, const RowList *rows,
                                      error);
     }
     return 1;
+}
+
+void expr_free_aggregates(ExprContext *ctx, int node) {
+    const ExprNode *n = &ctx->nodes[node];
+
+    switch (n->kind) {
+        case EXPR_LITERAL:
+        case EXPR_COLUMN:
+            break;
+        case EXPR_UNARY:
+            expr_free_aggregates(ctx, n->as.op.left);
+            break;
+        case EXPR_BINARY:
+            expr_free_aggregates(ctx, n->as.op.left);
+            expr_free_aggregates(ctx, n->as.op.right);
+            break;
+        case EXPR_IS_NULL:
+            expr_free_aggregates(ctx, n->as.is_null.operand);
+            break;
+        case EXPR_LIKE:
+            expr_free_aggregates(ctx, n->as.like.operand);
+            expr_free_aggregates(ctx, n->as.like.pattern);
+            if (n->as.like.escape >= 0) {
+                expr_free_aggregates(ctx, n->as.like.escape);
+            }
+            break;
+        case EXPR_AGGREGATE:
+            values_free(&ctx->aggregates[node], 1);
+            ctx->aggregates[node] = null_value();
+            break;
+    }
 }

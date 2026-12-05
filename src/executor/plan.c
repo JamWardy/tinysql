@@ -460,7 +460,6 @@ static void add_plan(CandidatePlans *candidates, PlanKind kind, double reads,
     Plan *plan = &candidates->plans[candidates->count++];
 
     plan->kind = kind;
-    plan->constraint = NULL;
     plan->index = NULL;
     plan->equal_count = 0;
     plan->range = NULL;
@@ -468,28 +467,6 @@ static void add_plan(CandidatePlans *candidates, PlanKind kind, double reads,
     plan->ordering = ORDERING_NONE;
     plan->reads = reads;
     plan->cost = reads * cost_per_row;
-}
-
-// Each finds at most one row, through the key's hash index.
-static void add_key_plans(const Table *table, CandidatePlans *candidates) {
-    for (size_t c = 0; c < table->constraint_count; c++) {
-        const ColumnList *key = &table->constraints[c].columns;
-        size_t i = 0;
-
-        while (i < key->count &&
-               candidates->indexable[key->positions[i]].equal >= 0) {
-            i++;
-        }
-        if (i == key->count) {
-            add_plan(candidates, PLAN_KEY, table->row_count > 0 ? 1.0 : 0.0,
-                     COST_INDEX);
-
-            Plan *plan = &candidates->plans[candidates->count - 1];
-
-            plan->constraint = &table->constraints[c];
-            plan->ordering = ORDERING_FORWARDS;  // One row is in order.
-        }
-    }
 }
 
 // Whether walking index, with its first equal_count columns pinned, gives
@@ -509,7 +486,8 @@ static int index_gives_order(const TreeIndex *index, size_t equal_count,
 }
 
 // For each index whose leading columns the WHERE pins with =, or with a range
-// on its first unpinned column, or that gives the ORDER BY's order.
+// on its first unpinned column, or that gives the ORDER BY's order. A key's
+// index with every column pinned finds at most one row, which is in any order.
 static void add_index_plans(const Table *table, const ExprContext *ctx,
                             const RowOrder *order,
                             CandidatePlans *candidates) {
@@ -555,15 +533,19 @@ static void add_index_plans(const Table *table, const ExprContext *ctx,
                 }
             }
         }
-        int gives_order = index_gives_order(index, k, order);
+        int whole_key = index->unique && k == index->columns.count;
+        int gives_order = whole_key || index_gives_order(index, k, order);
 
         if (k == 0 && !range && !gives_order) {
             continue;
         }
 
-        add_plan(candidates, PLAN_INDEX,
-                 estimate_rows(table->row_count, fraction),
-                 COST_INDEX);
+        double reads = estimate_rows(table->row_count, fraction);
+
+        if (whole_key && reads > 1.0) {
+            reads = 1.0;
+        }
+        add_plan(candidates, PLAN_INDEX, reads, COST_INDEX);
         Plan *plan = &candidates->plans[candidates->count - 1];
         plan->index = index;
         plan->equal_count = k;
@@ -571,7 +553,9 @@ static void add_index_plans(const Table *table, const ExprContext *ctx,
         plan->like = like;
 
         // A pinned ORDER BY column has one value, so any direction will do.
-        if (gives_order) {
+        if (whole_key) {
+            plan->ordering = ORDERING_FORWARDS;
+        } else if (gives_order) {
             int on_next = k < index->columns.count &&
                           index->columns.positions[k] == order->column;
 
@@ -629,7 +613,6 @@ void choose_plan(const Table *table, const Filter *filter,
     candidates->matches = (double)table->row_count;
     if (filter) {
         find_indexable_conditions(filter, filter->root, candidates->indexable);
-        add_key_plans(table, candidates);
 
         double selectivity = estimate_selectivity(filter->ctx, filter->root);
 
@@ -640,8 +623,11 @@ void choose_plan(const Table *table, const Filter *filter,
 
     // A WHERE that pins down a whole key matches at most its one row.
     for (size_t i = 1; i < candidates->count; i++) {
-        if (candidates->plans[i].kind == PLAN_KEY &&
-            candidates->matches > candidates->plans[i].reads) {
+        const Plan *plan = &candidates->plans[i];
+
+        if (plan->index->unique &&
+            plan->equal_count == plan->index->columns.count &&
+            candidates->matches > plan->reads) {
             candidates->matches = candidates->plans[i].reads;
         }
     }

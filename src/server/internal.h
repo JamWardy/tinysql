@@ -5,8 +5,10 @@
 // server.h.
 
 #include <stddef.h>
+#include <stdio.h>
 #include <sys/select.h>
 
+#include "files.h"
 #include "protocol.h"
 #include "server.h"
 
@@ -28,11 +30,23 @@ typedef enum {
     CONNECTION_REPLICA,  // A replica of this server, sent each commit.
 } ConnectionState;
 
+// A replica's snapshot being sent: a copy of the database's files, taken when
+// it connected, sent a chunk at a time as its socket drains, so the files
+// needn't fit in memory and can't change mid-way.
+typedef struct {
+    char *dir;       // The copy, deleted once sent.
+    FileNames files;
+    size_t next;     // The file to send next.
+    FILE *current;   // The file being sent, or NULL between files.
+    Buffer held;     // Units committed meanwhile, sent after the files.
+} Snapshot;
+
 typedef struct {
     ConnectionState state;
     int fd;
     Buffer in;
     Buffer out;
+    Snapshot *snapshot;  // CONNECTION_REPLICA's, until it's all queued.
     unsigned long long ticket;  // CONNECTION_WAITING's place in the queue.
     double last_reply;          // When its last reply was ready.
     int timed_out;              // Its transaction was rolled back for idling.
@@ -60,6 +74,7 @@ typedef struct {
     Buffer in;
     Buffer out;       // The 'R', until it's sent.
     double retry_at;  // UPSTREAM_DISCONNECTED's.
+    FILE *receiving;  // UPSTREAM_SYNCING's file being written, or NULL.
 } Upstream;
 
 typedef enum {
@@ -70,6 +85,8 @@ typedef enum {
 typedef struct {
     Database *db;
     const char *path;
+    size_t pool_pages;
+    unsigned snapshots_taken;  // Numbers each snapshot's copy.
     int listener;
     Connection connections[MAX_CONNECTIONS];
     Connection *owner;  // The one whose transaction is open, or NULL.
@@ -101,6 +118,13 @@ void rollback_owner(Server *server, const char *why);
 
 // Answers a waiting 'R' with the snapshot, and makes conn a replica.
 void serve_replicate(Server *server, Connection *conn);
+
+// Queues more of a replica's snapshot once its socket has taken most of
+// what's queued.
+void snapshot_refill(Server *server, Connection *conn);
+
+// Deletes the copy, for a replica that's gone.
+void snapshot_free(Snapshot *snapshot);
 
 // Adds a statement that changed the database to the unit being gathered.
 void record_change(Server *server, const Query *query);

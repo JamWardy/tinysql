@@ -96,7 +96,7 @@ static int fail_same_key(const CreateStatement *create, const ColumnList *key,
                 "key (%s) is declared twice", text);
 }
 
-// Tables and indexes share one set of names, as in Postgres and SQLite.
+// Tables, indexes and sequences share one set of names, as in Postgres.
 static int check_name_free(const Database *db, const char *name, Error *error) {
     size_t table;
     size_t index;
@@ -108,6 +108,14 @@ static int check_name_free(const Database *db, const char *name, Error *error) {
     if (database_find_index(db, name, &table, &index)) {
         return fail(error, ERROR_DUPLICATE_TABLE,
                     "index '%s' already exists", name);
+    }
+    for (table = 0; table < db->count; table++) {
+        const char *sequence = db->tables[table].sequence_name;
+
+        if (sequence && strcmp(sequence, name) == 0) {
+            return fail(error, ERROR_DUPLICATE_TABLE,
+                        "sequence '%s' already exists", name);
+        }
     }
     return 1;
 }
@@ -147,35 +155,37 @@ int execute_create(Database *db, const Statement *stmt, Error *error) {
         return 0;
     }
 
-    Table *table = database_create_table(db, stmt->table_name,
-                                         create->columns,
-                                         (size_t)create->column_count);
-    if (!table) {
-        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
-    }
+    KeySpec specs[MAX_KEYS];
 
-    // Undo the half-made table, so a failure leaves no trace.
     for (int i = 0; i < create->key_count; i++) {
-        if (!table_add_constraint(table, create->keys[i].kind, &keys[i])) {
-            database_drop_table(db, table);
-            return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
-        }
+        specs[i].kind = create->keys[i].kind;
+        specs[i].columns = keys[i];
     }
+    return database_create_table(db, stmt->table_name, create->columns,
+                                 (size_t)create->column_count, specs,
+                                 (size_t)create->key_count,
+                                 create->has_autoincrement, error);
+}
 
-    table->autoincrement = create->has_autoincrement;
+// CREATE INDEX's, not counting keys' own.
+static size_t plain_index_count(const Table *table) {
+    size_t count = 0;
 
-    return 1;
+    for (size_t i = 0; i < table->index_count; i++) {
+        count += !table->indexes[i].unique;
+    }
+    return count;
 }
 
 int execute_create_index(Database *db, const Statement *stmt, Error *error) {
     const CreateIndexStatement *create = &stmt->as.create_index;
-    Table *table = resolve_table(db, stmt->table_name, error);
+    Table *table = resolve_table_to_change(db, stmt->table_name, error);
     ColumnList columns;
 
     if (!table || !check_name_free(db, create->name, error)) {
         return 0;
     }
-    if (table->index_count == MAX_INDEXES) {
+    if (plain_index_count(table) == MAX_INDEXES) {
         return fail(error, ERROR_PROGRAM_LIMIT,
                     "too many indexes on table '%s' "
                     "(max %d)", table->name, MAX_INDEXES);
@@ -196,10 +206,7 @@ int execute_create_index(Database *db, const Statement *stmt, Error *error) {
         }
     }
 
-    if (!table_add_index(table, create->name, &columns)) {
-        return fail(error, ERROR_OUT_OF_MEMORY, "out of memory");
-    }
-    return 1;
+    return database_create_index(db, table, create->name, &columns, error);
 }
 
 int execute_drop_index(Database *db, const Statement *stmt, Error *error) {
@@ -211,17 +218,24 @@ int execute_drop_index(Database *db, const Statement *stmt, Error *error) {
                     stmt->index_name);
     }
 
-    table_drop_index(&db->tables[table], index);
-    return 1;
+    Table *owner = &db->tables[table];
+
+    // A key's index goes with its key, as in Postgres, where its constraint
+    // has the same name.
+    if (owner->indexes[index].unique) {
+        return fail(error, ERROR_DEPENDENT_OBJECTS_STILL_EXIST,
+                    "cannot drop index %s because constraint %s on table %s "
+                    "requires it", stmt->index_name, stmt->index_name,
+                    owner->name);
+    }
+    return database_drop_index(db, owner, index, error);
 }
 
 int execute_drop(Database *db, const Statement *stmt, Error *error) {
-    Table *table = resolve_table(db, stmt->table_name, error);
+    Table *table = resolve_table_to_change(db, stmt->table_name, error);
 
     if (!table) {
         return 0;
     }
-
-    database_drop_table(db, table);
-    return 1;
+    return database_drop_table(db, table, error);
 }

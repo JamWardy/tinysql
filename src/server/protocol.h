@@ -17,10 +17,15 @@
 //   'D' row         one value per column
 //   'C' complete    u64 rows inserted, updated or deleted
 //   'E' error       5-byte SQLSTATE, then u32 length + message
-//   'Z' ready       'I' idle, or 'T' in a transaction
+//   'Z' ready       'I' idle, 'T' in a transaction, or 'E' in one that
+//                   failed, as Postgres's
 //
-// Primary to replica, answering 'R' with S, then a U after each commit:
-//   'S' snapshot    the primary's database file, byte for byte
+// Primary to replica, answering 'R' with the database's files, each an n and
+// its d's, then a c, then a U after each commit, with Postgres's letters for
+// a base backup's messages:
+//   'n' new file    u32 length + the file's name
+//   'd' data        the next bytes of that file, at most SNAPSHOT_CHUNK
+//   'c' done        empty: every file has been sent
 //   'U' unit        what one commit changed: u32 count, then that many
 //                   statements, as in 'Q'
 //
@@ -40,9 +45,12 @@
 // server allocate whatever it likes.
 #define PROTOCOL_MAX_BODY (1024 * 1024)
 
-// The primary is trusted, and its snapshot is the whole database, so a
-// replica takes whatever the 4-byte length can say.
+// The primary is trusted, so a replica takes whatever the 4-byte length can
+// say.
 #define PROTOCOL_MAX_FROM_PRIMARY 0xFFFFFFFFu
+
+// The most of a file one 'd' message holds.
+#define SNAPSHOT_CHUNK (64 * 1024)
 
 typedef enum {
     MESSAGE_QUERY = 'Q',
@@ -53,7 +61,9 @@ typedef enum {
     MESSAGE_COMPLETE = 'C',
     MESSAGE_ERROR = 'E',
     MESSAGE_READY = 'Z',
-    MESSAGE_SNAPSHOT = 'S',
+    MESSAGE_SNAPSHOT_FILE = 'n',
+    MESSAGE_SNAPSHOT_DATA = 'd',
+    MESSAGE_SNAPSHOT_DONE = 'c',
     MESSAGE_UNIT = 'U',
 } MessageType;
 
@@ -109,16 +119,25 @@ int protocol_read_unit(const unsigned char *body, size_t length, Unit *out,
 
 void unit_free(Unit *unit);
 
+// An 'n' message's file name, which the caller frees. Fails on one that could
+// name a file outside the snapshot's folder.
+int protocol_read_snapshot_file(const unsigned char *body, size_t length,
+                                char **name, Error *error);
+
 // Each appends whole messages to out, and fails only if memory ran out, in
 // which case out may hold part of them.
 
 // T and D only if result has columns, then C.
 int protocol_write_result(Buffer *out, const Result *result);
 int protocol_write_error(Buffer *out, const Error *error);
-int protocol_write_ready(Buffer *out, int in_transaction);
+// status is 'I', 'T' or 'E'.
+int protocol_write_ready(Buffer *out, char status);
 
 int protocol_write_replicate(Buffer *out);
-int protocol_write_snapshot(Buffer *out, const Buffer *file);
+int protocol_write_snapshot_file(Buffer *out, const char *name);
+int protocol_write_snapshot_data(Buffer *out, const unsigned char *bytes,
+                                 size_t length);
+int protocol_write_snapshot_done(Buffer *out);
 
 // Adds one statement to statements, the body of a unit being gathered.
 int protocol_append_statement(Buffer *statements, const char *sql,

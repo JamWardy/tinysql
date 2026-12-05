@@ -15,6 +15,18 @@ Table *resolve_table(const Database *db, const char *name, Error *error) {
     return table;
 }
 
+Table *resolve_table_to_change(const Database *db, const char *name,
+                               Error *error) {
+    Table *table = resolve_table(db, name, error);
+
+    if (table && table->catalogue) {
+        fail(error, ERROR_INSUFFICIENT_PRIVILEGE,
+             "permission denied for table %s", name);
+        return NULL;
+    }
+    return table;
+}
+
 int check_type(const Column *column, DataType given, const char *what,
                Error *error) {
     if (given != TYPE_NULL && given != column->type) {
