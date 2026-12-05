@@ -1,10 +1,9 @@
-# Hash indexes and B-trees
+# Indexes: hash indexes and B-trees
 
-TinySQL has both kinds of index. Each `PRIMARY KEY` and `UNIQUE` key has
-a hash index (`src/storage/index.c`), and `CREATE INDEX` makes a B+ tree
-(`src/storage/btree.c`), the kind SQLite, PostgreSQL and MySQL use by default.
-This note says how the two differ, why each is used where it is, and how
-the B+ tree works.
+Every TinySQL index is a B+ tree (`src/storage/btree.c`), the kind SQLite,
+PostgreSQL and MySQL use by default: each `PRIMARY KEY` and `UNIQUE` key's,
+and each from `CREATE INDEX`. This note says how hash indexes and B-trees
+differ, why TinySQL uses B-trees, and how its B+ tree works.
 
 ## Hash index
 
@@ -42,20 +41,21 @@ search starts at the root and picks the right child at each level.
 | `WHERE price < 2000` | Reads every row | Fast |
 | `ORDER BY` and `LIMIT` | Must sort | Already in order |
 | `LIKE 'abc%'` | Reads every row | Fast |
-| Writing one | About 150 lines (`index.c`) | About 750 (`btree.c`): nodes split when full and merge when emptied |
 
-## Which TinySQL uses where
+## Why TinySQL uses B-trees
 
-- **Keys use hash indexes.** A key is looked up by `=` to check it's
-  free on every `INSERT` and `UPDATE`, and `WHERE id = ?` finds one row.
-  That's what a hash does best, and nothing the shop runs needs a range
-  on a key.
 - **`CREATE INDEX` makes a B+ tree,** as the shop's availability check,
   `item_id = ? AND expires_at > ?`, needs a range. A hash finds only
   equal values.
+- **Keys' indexes are B+ trees** too: one kind of index on pages is
+  less to build than two, and a key's index then
+  serves ranges and `ORDER BY` too. A key is still checked on every
+  `INSERT` and `UPDATE`, at log(n) steps rather than about 1. Postgres
+  does the same: a `PRIMARY KEY` or `UNIQUE` constraint makes a unique
+  B-tree index.
 
-Postgres has both too: B-trees by default, and `USING hash` for an index
-that only ever answers `=`.
+Postgres has hash indexes too, with `USING hash`, for an index that only
+ever answers `=`.
 
 ## B-tree or B+ tree
 
@@ -81,37 +81,32 @@ the tree is shallower. TinySQL's is one.
 
 ## How TinySQL's B+ tree works
 
-- **Entries.** Each holds a copy of its key's values and its row's
-  position, ordered by key as `ORDER BY` sorts (`NULL`s last), then by
-  position, so each entry is unique even when keys repeat. Copies, not
-  row positions, as Postgres's are: on disk, reading a row for every
-  comparison would cost a page read each time, so the index keeps its
-  own copy.
-- **Nodes** hold at most 32 entries, or 32 separators, and every node but
-  the root at least 16. `BTREE_ORDER` sets the 32; building with 4 makes
-  splits and merges frequent, for trying them out.
-- **Inserting.** A full leaf that gains an entry splits in two, and a
-  copy of the right half's first key goes up to the parent as a
-  separator. A full parent splits too, its middle separator moving up,
-  and so on to the root, which splits into a new root. That's the only
-  way the tree grows taller, so every leaf stays at the same depth.
-- **Removing.** A leaf left under half full borrows an entry from a
-  neighbour that can spare one, or else merges with it, taking the
-  separator between them out of the parent. A parent left under half
-  full does the same, up to the root, which is dropped when it's left
-  with one child.
-- **Running out of memory** changes nothing. An insert copies its key
-  and any separator, and makes any new nodes, before touching the tree.
-  A remove only needs memory to copy a separator for a borrow; without
-  it, the leaf merges if it fits, or stays under half full, which is
-  still a correct tree. So removing can't fail, and `DELETE` and
-  `UPDATE` needn't undo anything.
-- **Positions move.** Deleting a row moves every later row down one
-  place, so every later position in the tree, separators too, goes down
-  by one, as in the hash index. That reads every node, as deleting a row
-  already moves every later row.
-- **Not saved.** The file holds each index's name and columns, and the
-  tree is rebuilt as the rows are read, as the keys' hash indexes are.
+- **Pages.** Each node is an 8 KB page in the index's own file, read
+  through the buffer pool. Page 0 says which page is the root. A node's
+  items are packed in from the end of the page, with a slot for each at
+  the start, as a table's rows are (`heap.h`); the layout is at the top
+  of `btree.c`.
+- **Entries.** Each holds its key's values and its row's address (page
+  and slot), ordered by key as `ORDER BY` sorts (`NULL`s last), then by
+  address, so each entry is unique even when keys repeat, as Postgres's
+  are. The key is a copy, as reading the row for every comparison would
+  cost a page read each time.
+- **Separators.** An inner page's item is a child page and the first
+  entry that child may hold, key and address both. Its first item's
+  entry is never read: that child holds everything before the second's.
+- **Inserting.** A full page splits in two by bytes, as keys vary in
+  size, and the right half's first entry goes up to the parent as a
+  separator. A full parent splits too, and so on to the root, which
+  splits into a new root. That's the only way the tree grows taller, so
+  every leaf stays at the same depth. A key may take at most a third of
+  a page, so a page always takes three entries and a split always has
+  room.
+- **Removing** takes the entry out of its leaf and nothing more. Pages
+  never merge, and a leaf can be left empty; searches and walks skip
+  empty leaves. Postgres doesn't merge either, and frees empty pages
+  only in `VACUUM`.
+- **Changes wait in the buffer pool** until `COMMIT`, like any page, so
+  a failed statement's changes to an index go with the rest.
 
 ## Using an index
 

@@ -277,20 +277,27 @@ INSERT INTO users VALUES (1, 'Bob');   -- duplicate primary key ... id = 1
 UPDATE users SET id = 5;               -- fails if users has 2+ rows
 ```
 
-Each key has an index, so finding a row by its key doesn't read every
-row. A `WHERE` uses one when it needs `column = value` for every column
-of a key, alone or joined with `AND`:
+Each key has a B-tree index on its columns, in key order, as in
+Postgres, where each is a unique index. The planner uses it as any
+other (see "Indexes" and "Plans"), so it serves ranges and `ORDER BY`
+too:
 
 ```sql
-SELECT * FROM users WHERE id = 5;                     -- uses the index
-SELECT * FROM users WHERE id = 5 AND name = 'Ann';    -- uses it too
-SELECT * FROM users WHERE email = 'ann@example.com';  -- the UNIQUE one
-SELECT * FROM order_items WHERE order_id = 1 AND product_id = 10;
-SELECT * FROM order_items WHERE order_id = 1;  -- part of the key: reads all
+SELECT * FROM users WHERE id = 5;                     -- users_pkey
+SELECT * FROM users WHERE email = 'ann@example.com';  -- users_email_key
+SELECT * FROM order_items WHERE order_id = 1;  -- order_items_pkey's first
 SELECT * FROM users WHERE id = 5 OR id = 6;    -- OR: reads every row
 ```
 
-The same goes for `UPDATE` and `DELETE`.
+- It's named as Postgres names them: `<table>_pkey` for the primary key,
+  and `<table>_<columns>_key` for a `UNIQUE` key, its columns joined by
+  `_`. If the name is taken, a number goes after the `pkey` or `key`,
+  counting from 1 until one is free (`users_email_key1`).
+- `DROP INDEX` refuses it: `cannot drop index users_pkey because
+  constraint users_pkey on table users requires it`. It goes with its
+  table.
+- `.schema` shows it as the key, not as a `CREATE INDEX`.
+- It doesn't count towards the 16 indexes a table may have.
 
 ### IDs
 
@@ -312,7 +319,8 @@ INSERT INTO orders (item_id) VALUES (8) RETURNING id;   -- 11
   used if no other row has it, and if it's higher than any so far,
   chosen IDs carry on after it.
 - A deleted row's ID is never chosen again, as each table keeps the
-  highest ID it has had, rather than working out `MAX(id) + 1`. So an
+  highest ID it has had, in a sequence (see "Storage"), rather than
+  working out `MAX(id) + 1`. So an
   ID can stand for its row elsewhere, such as an order's at the
   payment provider.
 - `ROLLBACK` takes back the IDs its `INSERT`s chose, so they're chosen
@@ -392,16 +400,14 @@ Before a `SELECT`, `UPDATE` or `DELETE` reads any row, TinySQL plans how
 to find its rows, as Postgres does. It lists the ways that could work:
 
 - reading every row, which always works;
-- a key's own index, when the `WHERE` pins every column of a
-  `PRIMARY KEY` or `UNIQUE` key with `=`, which finds at most one row;
-- each `CREATE INDEX` index the `WHERE` can use (see "Indexes").
+- each index the `WHERE` can use, a key's included (see "Indexes").
 
 For each it estimates how many rows it would read, and gives it a cost:
 1 for each row read in turn, and 4 for each reached through an index,
 which costs more per row, as Postgres weighs reading in order against
 jumping about. The cheapest wins, and the first listed on a tie, so an
 index is used only when it reads under about a quarter of the rows. On a
-tiny table, reading every row can beat even a key.
+tiny table, reading every row can beat even a key's index.
 
 With an `ORDER BY`, a `SELECT` also considers each index that gives its
 order (see "Indexes"). A plan that gives the order needs no sort, and
@@ -505,6 +511,102 @@ elsewhere in the statement shows up only when it runs. It needs a value
 for each `?`, as running would. Unlike Postgres's `EXPLAIN`, it shows the ways
 it didn't choose, too.
 
+## Storage
+
+A database is a directory of files, read and written a page at a time,
+so it can be bigger than memory. Only the pages in use are held in
+memory.
+
+- **One file per table and per index**, named by a number, as Postgres
+  keeps each in its own file named by its filenode. Past 1 GB it goes
+  on in further files (`<number>.1`, `<number>.2`, …), as Postgres's
+  segments do.
+- **Pages are 8 KB**, Postgres's default.
+- **A table's page holds rows in slots**, as a Postgres heap page does:
+  a header, then a slot per row growing from the start, and the rows
+  themselves growing from the end, with the free space between.
+- **A row's address is its page and slot**, Postgres's ctid. Indexes
+  map each key to it.
+- **A row must fit in one page.** An `INSERT` or `UPDATE` that makes a
+  longer one fails. Postgres instead moves long values out of the row
+  with TOAST once a row is wider than about 2 KB; TinySQL has no TOAST
+  yet. An index's key must fit in a third of a page, 2,711 bytes, so a
+  page always takes three entries; a longer one fails the `INSERT` or
+  `UPDATE`.
+- **Each table has a free space map**, a second file (`<number>_fsm`),
+  as in Postgres. It keeps a byte per page for how much room the page
+  has, in a tree of maximums, so an `INSERT` finds a page with room
+  without reading them all. Space a `DELETE` frees is reused.
+- **`UPDATE` changes a row in place** if it still fits on its page, and
+  otherwise moves it to a page with room and updates the table's
+  indexes. Postgres writes a new version of the row every time, for
+  MVCC; TinySQL runs one transaction at a time, so it needs no old
+  versions.
+- **Every index is a B+ tree** of pages, in its own file. A
+  `PRIMARY KEY` or `UNIQUE` key gets one automatically, as in Postgres,
+  where each is a unique B-tree index. Entries are ordered by key, then
+  by the row's address, so each is unique, as Postgres's are. Pages
+  split when full but never merge, and a page a `DELETE` empties stays
+  in the tree, so an index file never shrinks. Postgres doesn't merge
+  either, and frees empty pages only in `VACUUM`, which TinySQL hasn't.
+- **The schema is kept in catalogue tables**, stored in pages like any
+  other table, and named after Postgres's, with its numbers for their
+  files. `SELECT` can read them, as in Postgres, but `.tables` and
+  `.schema` leave them out, as psql's `\d` commands do. `INSERT`,
+  `UPDATE`, `DELETE` and `DROP TABLE` on them fail. Their own layouts
+  are built in, so they aren't listed in them.
+
+  | Table | File | A row per | Columns |
+  |---|---|---|---|
+  | `pg_class` | 1259 | table, index or sequence | `oid INT`, `relname TEXT`, `relkind TEXT` (`'r'` table, `'i'` index, `'S'` sequence), `reltuples INT` (a table's rows) |
+  | `pg_attribute` | 1249 | column | `attrelid INT`, `attnum INT` (from 1), `attname TEXT`, `atttype TEXT` (`'INT'` or `'TEXT'`), `attnotnull INT` (0 or 1), `attidentity TEXT` (`'d'` for `AUTOINCREMENT`, else `NULL`) |
+  | `pg_index` | 2610 | index | `indexrelid INT`, `indrelid INT`, `indisunique INT`, `indisprimary INT`, `indkey TEXT` (column numbers, as `'1 3'`) |
+  | `pg_constraint` | 2606 | key | `conname TEXT`, `contype TEXT` (`'p'` or `'u'`), `conrelid INT`, `conindid INT`, `conkey TEXT` (as `'{1,3}'`) |
+  | `pg_depend` | 2608 | sequence | `objid INT` (the sequence), `refobjid INT` (its table), `refobjsubid INT` (its column), `deptype TEXT` (`'i'`, as Postgres marks an identity column's sequence) |
+  | `pg_statistic` | 2619 | analysed column | `starelid INT`, `staattnum INT`, `stanullfrac TEXT`, `stadistinct TEXT`, `stamcv TEXT`, `stamcvfreqs TEXT`, `stahistogram TEXT` |
+
+  A table, index or sequence is named by its `oid`, which is the
+  highest in `pg_class` plus one, from 16384, as Postgres's first
+  user object is. A key's constraint has its index's name. Fractions in
+  `pg_statistic` are written with 17 significant digits, so they read
+  back exactly, and lists as Postgres prints arrays: `'{1,5,9}'`, with
+  a text value in double quotes when it needs them (`'{a,"b c"}'`).
+
+  `reltuples` is kept exact by every `INSERT` and `DELETE`, and the
+  planner reads its row counts from it. Postgres's is an estimate,
+  refreshed by `ANALYZE` and `VACUUM`.
+
+  Changing a catalogue table fails as it does for a Postgres user who
+  isn't a superuser: `permission denied for table pg_class` (SQLSTATE
+  `42501`).
+- **An `AUTOINCREMENT` table's highest ID is kept in a sequence**: a
+  one-row table of its own, with one column, `last_value INT`, in its
+  own file, listed in `pg_class` with kind `S`, as Postgres keeps an
+  identity column's values. It's named `<table>_<column>_seq`, as
+  Postgres names a `serial` column's, with a number after `seq` if
+  that's taken, as for a key's index. `pg_depend` links it to its
+  column. The rules
+  for choosing IDs stay those under "IDs", not Postgres's: there, a
+  value a rolled-back transaction took is never handed out again. Here
+  `ROLLBACK` takes it back, as the sequence's page, like any other,
+  stays in the buffer pool until `COMMIT`.
+- **The buffer pool** holds `--shared-buffers` worth of pages, 128 MB
+  by default, as Postgres's `shared_buffers` setting. It's read as
+  Postgres reads that setting: a bare number is pages, or a number
+  with `B`, `kB`, `MB`, `GB` or `TB` after it is bytes, and it's at
+  least 128 kB. `tinysql` and `tinysql-server` both take it. It evicts by
+  clock sweep, as Postgres's shared buffers do: each page counts its
+  recent uses up to 5, a sweep around the pool lowers each count, and
+  the first page found at 0 and not in use is evicted. A changed page
+  is never evicted: it waits for `COMMIT` to write it (see
+  "Transactions").
+- **A new replica is sent every file** in the directory, in chunks, as
+  Postgres's `pg_basebackup` copies a database's files over the
+  replication protocol.
+- **Older single-file databases**, file format versions 1 to 8, are
+  converted by a separate command, `tinysql --convert old.db newdir/`,
+  which leaves the old file as it was. Opening one directly fails.
+
 ## Transactions
 
 `BEGIN` starts a transaction: the statements after it take effect
@@ -517,26 +619,41 @@ INSERT INTO orders VALUES (12, 5, 1);
 COMMIT;      -- both saved, or ROLLBACK; for neither
 ```
 
-Outside a transaction, each change is saved to the file as soon as it
-succeeds. Inside one, changes are seen by the statements that follow
-but stay in memory: `COMMIT` saves them, and `ROLLBACK` throws them
-away by loading the file again, which still holds the database as it
-was at `BEGIN`. Quitting without `COMMIT` saves nothing. Any statement
-can be in a transaction, `CREATE TABLE` and `DROP TABLE` included.
+Outside a transaction, each change is saved as soon as it succeeds.
+Inside one, changes are seen by the statements that follow, but the
+pages they change stay in the buffer pool (see "Storage"): `COMMIT`
+writes them to their files, and `ROLLBACK` throws them away, so the
+files still hold the database as it was at `BEGIN`. Quitting without
+`COMMIT` saves nothing. Any statement can be in a transaction,
+`CREATE TABLE` and `DROP TABLE` included: a dropped table's files are
+deleted at `COMMIT`, and a new table's at `ROLLBACK`.
 
-- **A transaction needs a database file.** Without one there's nothing
-  for `ROLLBACK` to load, so `BEGIN` fails.
-- **A statement that fails ends nothing.** It changes nothing, as
-  always, and the transaction carries on, as in SQLite. Whether to
-  `ROLLBACK` is up to whoever sent it.
+- **A transaction needs a database directory.** Without one, the
+  database lives only in the buffer pool, with no copy of its pages as
+  they were at `BEGIN` for `ROLLBACK` to go back to, so `BEGIN` fails.
+  For the same reason, a statement there that fails partway, such as
+  when the buffer pool is full, may leave some of its changes made.
+- **A statement that fails aborts the transaction**, as in Postgres.
+  Nothing the transaction did is kept, and every statement after it
+  but `COMMIT` and `ROLLBACK` fails with `current transaction is
+  aborted, commands ignored until end of transaction block` (SQLSTATE
+  `25P02`). `COMMIT` then rolls back instead, as Postgres's does. The
+  server's ready message says `'E'` meanwhile, as Postgres's does.
+  Outside a transaction, a statement that fails changes nothing.
 - **`BEGIN` in a transaction, or `COMMIT` or `ROLLBACK` outside one,
   does nothing,** and isn't an error.
-- **If `COMMIT` can't save**, it fails and the transaction stays open,
-  so it can be retried or rolled back. Likewise if `ROLLBACK` can't
-  load the file.
-- **If a change outside a transaction failed to save**, the next
-  `BEGIN` saves it first, and fails if it still can't, as a `ROLLBACK`
-  would otherwise lose it.
+- **If `COMMIT` can't save**, it fails and the transaction stays open.
+  If it wrote nothing, it can be retried or rolled back. Once it has
+  written some pages, only `COMMIT` can be retried: `ROLLBACK` fails,
+  as it can't put back pages already written.
+- **A transaction must fit in the buffer pool.** A statement that
+  needs a free page when every page holds the transaction's changes
+  fails, with SQLSTATE `54000`.
+- **A crash during `COMMIT` can corrupt the database**, as some pages
+  may be written and others not. A write-ahead log will fix this.
+- **If a change outside a transaction failed to save**, it stays in
+  the buffer pool, and the next statement that changes anything, or
+  `BEGIN`, saves it first, and fails if it still can't.
 
 `BEGIN TRANSACTION` and `END` aren't accepted.
 
